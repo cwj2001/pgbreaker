@@ -1,0 +1,14 @@
+tests/pg/run_pg_tests.sh
+  h_e67542e3287ef7 1-1153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "613529b4db5b0474c20da376ebdd02080815af1e",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
