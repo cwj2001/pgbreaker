@@ -1,0 +1,19 @@
+tests/pg/run_pg_tests.sh
+  s_1c1b9609926b44::t_ab630996f4bdb6 2191-2345,2388,2390,2482,2499-2500
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ed183155bdcd6acd1cf8e48d28dcef6e8d0e9c95",
+  "prompts": {},
+  "sessions": {
+    "s_1c1b9609926b44": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9181f0ad-125d-4922-a428-e43b68156985",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
