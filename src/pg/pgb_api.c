@@ -273,6 +273,11 @@ pgb_sql_trip(PG_FUNCTION_ARGS)
 	pgb_require_shmem();
 
 	query_id = PG_GETARG_INT64(0);
+	if (query_id == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("query_id must be non-zero for pgbreaker.trip(); use pgbreaker.set_rule(query_id => 0, max_concurrency => 0) for an instance-wide trip")));
+
 	rule_id = pgb_upsert_rule((int64_t) query_id,
 							  InvalidOid,
 							  InvalidOid,
@@ -534,10 +539,8 @@ pgb_sql_rules_view(PG_FUNCTION_ARGS)
 	uint32_t        count = 0u;
 	uint32_t        i;
 
+	pgb_require_shmem();
 	rsinfo = pgb_init_srf(fcinfo);
-
-	if (pgb_shmem == NULL || pgb_slots == NULL)
-		return (Datum) 0;
 
 	rows = (PgbRuleViewRow *) palloc(sizeof(PgbRuleViewRow) *
 									 (size_t) pgb_shmem->max_rules);
@@ -640,22 +643,20 @@ pgb_sql_status_view(PG_FUNCTION_ARGS)
 	ReturnSetInfo *rsinfo;
 	Datum          values[PGB_STATUS_VIEW_COLS];
 	bool           nulls[PGB_STATUS_VIEW_COLS];
-	uint64_t       epoch = 0ULL;
-	uint32_t       count = 0u;
-	uint32_t       max_rules = (uint32_t) pgb_max_rules;
+	uint64_t       epoch;
+	uint32_t       count;
+	uint32_t       max_rules;
 	char          *persist_path;
 
+	pgb_require_shmem();
 	rsinfo = pgb_init_srf(fcinfo);
 
 	memset(values, 0, sizeof(values));
 	memset(nulls, 0, sizeof(nulls));
 
-	if (pgb_shmem != NULL)
-	{
-		epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
-		count = pgb_atomic_load_acquire_u32(&pgb_shmem->rule_count);
-		max_rules = pgb_shmem->max_rules;
-	}
+	epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
+	count = pgb_atomic_load_acquire_u32(&pgb_shmem->rule_count);
+	max_rules = pgb_shmem->max_rules;
 
 	if (DataDir != NULL)
 		persist_path = psprintf("%s/%s", DataDir, PGB_PERSIST_REL_PATH);

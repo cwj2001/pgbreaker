@@ -23,7 +23,13 @@
 #include "executor/executor.h"
 #include "fmgr.h"
 #include "miscadmin.h"
-#if PG_VERSION_NUM >= 160000
+#if defined(__has_include)
+#if __has_include("nodes/queryjumble.h")
+#include "nodes/queryjumble.h"
+#else
+#include "utils/queryjumble.h"
+#endif
+#elif PG_VERSION_NUM >= 160000
 #include "nodes/queryjumble.h"
 #else
 #include "utils/queryjumble.h"

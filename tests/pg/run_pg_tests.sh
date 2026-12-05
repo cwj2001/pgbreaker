@@ -247,6 +247,22 @@ wait_for_active_count() {
 	fail "Timed out waiting for rule_id=$rule_id active_count=$expected (last='$cur')"
 }
 
+now_ms() {
+	python3 -c 'import time; print(int(time.time() * 1000))'
+}
+
+set_shared_preload() {
+	local conf="$1"
+	local val="$2"
+	python3 - "$conf" "$val" <<'PY'
+import re, sys
+path, val = sys.argv[1], sys.argv[2]
+txt = open(path, "r", encoding="utf-8").read()
+txt = re.sub(r"^shared_preload_libraries\s*=.*$", f"shared_preload_libraries = '{val}'", txt, flags=re.M)
+open(path, "w", encoding="utf-8").write(txt)
+PY
+}
+
 assert_all_active_zero() {
 	local context="$1"
 	local total
@@ -358,6 +374,11 @@ test_01_basic_api() {
 	# Verify status rule_count == 2.
 	assert_eq "$(psql_su -c "SELECT rule_count FROM pgbreaker.status;")" "2" "status rule_count=2"
 
+	# trip(0) must be rejected to prevent accidental instance-wide blackout.
+	run_sql_capture "$PRIMARY_PORT" "$SUPERUSER" postgres "SELECT pgbreaker.trip(0);" out rc
+	assert_eq "$rc" "3" "trip(0) is rejected"
+	assert_contains "$out" "22023" "trip(0) raises SQLSTATE 22023"
+
 	# Parameter validation errors.
 	run_sql_capture "$PRIMARY_PORT" "$SUPERUSER" postgres "SELECT pgbreaker.set_rule(query_id => $q1, max_concurrency => -2);" out rc
 	assert_eq "$rc" "3" "max_concurrency=-2 fails"
@@ -371,6 +392,15 @@ test_01_basic_api() {
 	assert_eq "$rc" "3" "burst=-1 fails"
 	assert_contains "$out" "22023" "burst=-1 SQLSTATE 22023"
 
+	# Dropped role_oid must render NULL role_name in pgbreaker.rules without crashing.
+	psql_su -c "CREATE ROLE pgb_temp_drop_role LOGIN NOSUPERUSER;" >/dev/null
+	local drop_rid
+	drop_rid="$(psql_su -c "SELECT pgbreaker.set_rule(query_id => $q1, role_name => 'pgb_temp_drop_role', max_concurrency => 2);")"
+	psql_su -c "DROP ROLE pgb_temp_drop_role;" >/dev/null
+	out="$(psql_su -c "SELECT role_oid > 0, role_name IS NULL FROM pgbreaker.rules WHERE rule_id = $drop_rid;")"
+	assert_eq "$out" "t|t" "dropped role renders NULL role_name safely in pgbreaker.rules"
+	psql_su -c "SELECT pgbreaker.remove_rule($drop_rid);" >/dev/null
+
 	# remove_rule()
 	removed="$(psql_su -c "SELECT pgbreaker.remove_rule(rule_id => $r2);")"
 	assert_eq "$removed" "t" "remove_rule() returns true for existing rule"
@@ -379,7 +409,7 @@ test_01_basic_api() {
 
 	# clear_rules()
 	r3="$(psql_su -c "SELECT pgbreaker.trip($q2);")"
-	assert_eq "$r3" "3" "third rule_id monotonic"
+	assert_eq "$r3" "4" "rule_id monotonic after dropped-role rule"
 	cleared="$(psql_su -c "SELECT pgbreaker.clear_rules();")"
 	assert_eq "$cleared" "2" "clear_rules() returns exact cleared count"
 	assert_eq "$(psql_su -c "SELECT rule_count FROM pgbreaker.status;")" "0" "rule_count=0 after clear_rules()"
@@ -551,9 +581,13 @@ EOF
 	psql_su -c "SELECT pgbreaker.clear_rules();" >/dev/null
 
 	# 4c. Parallel worker exemption (IsParallelWorker()): max_concurrency=1 allows a parallel query.
+	local parallel_guc="debug_parallel_query"
+	if [ "$PG_MAJOR" -lt 16 ]; then
+		parallel_guc="force_parallel_mode"
+	fi
 	psql_su -c "SELECT pgbreaker.set_rule(query_id => 0, role_name => 'app_user', max_concurrency => 1);" >/dev/null
-	out="$(psql_user app_user <<'SQL'
-SET debug_parallel_query = on;
+	out="$(psql_user app_user <<SQL
+SET $parallel_guc = on;
 SET max_parallel_workers_per_gather = 2;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
@@ -623,9 +657,9 @@ test_05_concurrency_limit() {
 	wait_for_active_count "$rid" "2" 4000
 
 	# 3rd concurrent session must fail immediately (fast-fail, no waiting).
-	t0="$(date +%s%3N)"
+	t0="$(now_ms)"
 	run_sql_capture "$PRIMARY_PORT" app_user postgres "SELECT pg_sleep(1.5);" out rc
-	t1="$(date +%s%3N)"
+	t1="$(now_ms)"
 	elapsed_ms=$((t1 - t0))
 
 	assert_eq "$rc" "3" "3rd concurrent session rejected"
@@ -755,8 +789,17 @@ SAVEPOINT sp_outer;
 DECLARE c_outer CURSOR FOR SELECT id FROM pgb_test_tbl LIMIT 10;
 FETCH 1 FROM c_outer;
 ROLLBACK;
+
+BEGIN;
+DECLARE c_first CURSOR FOR SELECT id FROM pgb_test_tbl LIMIT 10;
+DECLARE c_second CURSOR FOR SELECT id FROM pgb_test_tbl LIMIT 10;
+FETCH 1 FROM c_first;
+FETCH 1 FROM c_second;
+CLOSE c_first;
+CLOSE c_second;
+COMMIT;
 SQL
-	assert_all_active_zero "chaos 6e (SAVEPOINT / ROLLBACK TO SAVEPOINT / cursors)"
+	assert_all_active_zero "chaos 6e (SAVEPOINT / ROLLBACK TO SAVEPOINT / out-of-order cursors)"
 
 	# 6f. PL/pgSQL deep recursion + internal EXCEPTION under max_concurrency=1 (no self-lock!).
 	psql_su -c "SELECT pgbreaker.set_rule(query_id => 0, role_name => 'app_user', max_concurrency => 1);" >/dev/null
@@ -942,7 +985,31 @@ open(p, "wb").write(data)
 
 	# Clean up corrupt file by rewriting clean empty ruleset.
 	psql_su -c "SELECT pgbreaker.clear_rules();" >/dev/null
-	pass_suite "Test 9: Restart persistence (3 rules restored verbatim) + Fail-Open on CRC-corrupt & truncated files"
+
+	# 9d. Un-preloaded safety check: when pgbreaker is NOT in shared_preload_libraries,
+	# mutating APIs AND views must fail cleanly with SQLSTATE 55000 (no silent lie or crash).
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
+	set_shared_preload "$PRIMARY_DATA/postgresql.conf" ""
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
+
+	run_sql_capture "$PRIMARY_PORT" "$SUPERUSER" postgres "SELECT pgbreaker.trip(12345);" out rc
+	assert_eq "$rc" "3" "trip() fails cleanly when not preloaded"
+	assert_contains "$out" "55000" "un-preloaded trip() SQLSTATE 55000"
+	assert_contains "$out" "shared_preload_libraries" "un-preloaded trip() mentions shared_preload_libraries"
+
+	run_sql_capture "$PRIMARY_PORT" "$SUPERUSER" postgres "SELECT * FROM pgbreaker.rules;" out rc
+	assert_eq "$rc" "3" "pgbreaker.rules fails cleanly when not preloaded"
+	assert_contains "$out" "55000" "un-preloaded rules view SQLSTATE 55000"
+
+	run_sql_capture "$PRIMARY_PORT" "$SUPERUSER" postgres "SELECT * FROM pgbreaker.status;" out rc
+	assert_eq "$rc" "3" "pgbreaker.status fails cleanly when not preloaded"
+	assert_contains "$out" "55000" "un-preloaded status view SQLSTATE 55000"
+
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
+	set_shared_preload "$PRIMARY_DATA/postgresql.conf" "pgbreaker"
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
+
+	pass_suite "Test 9: Restart persistence (3 rules restored verbatim), Fail-Open corrupt recovery & un-preloaded 55000 guard"
 }
 
 # -------------------------------------------------------------------------
@@ -1055,7 +1122,7 @@ SQL
 
 	# Case 1: Vanilla PG (shared_preload_libraries = '', compute_query_id = 'on').
 	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
-	sed -i "s/^shared_preload_libraries = .*/shared_preload_libraries = ''/" "$PRIMARY_DATA/postgresql.conf"
+	set_shared_preload "$PRIMARY_DATA/postgresql.conf" ""
 	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
 
 	res_vanilla="$(run_pgbench_case "vanilla")"
@@ -1064,7 +1131,7 @@ SQL
 
 	# Reload with pgbreaker enabled.
 	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
-	sed -i "s/^shared_preload_libraries = .*/shared_preload_libraries = 'pgbreaker'/" "$PRIMARY_DATA/postgresql.conf"
+	set_shared_preload "$PRIMARY_DATA/postgresql.conf" "pgbreaker"
 	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
 
 	# Case 2: pgbreaker loaded, 0 rules (fast-path bypass).
