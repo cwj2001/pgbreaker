@@ -1,0 +1,36 @@
+# Build artifacts
+*.o
+*.so
+*.dylib
+*.bc
+*.a
+*.la
+*.lo
+*.d
+build/
+
+# PostgreSQL PGXS & regression test outputs
+tmp_check/
+results/
+regression.diffs
+regression.out
+log/
+
+# Core standalone test binaries
+tests/core/test_pgb_core
+tests/core/test_pgb_core_asan
+tests/core/test_pgb_core_tsan
+tests/core/test_pgb_core_release
+tests/core/*.bin
+tests/core/*.out
+
+# Runtime state files
+*.rules
+*.rules.tmp
+
+# Editor & tooling files
+*.swp
+*.swo
+*~
+.DS_Store
+compile_commands.json
