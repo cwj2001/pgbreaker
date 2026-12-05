@@ -1,0 +1,19 @@
+CONTRIBUTING.md
+  s_d0dca72ce51906::t_10b56567dcaae3 1-51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7b032c321fa88930a8aab06eca982af4c9e560b4",
+  "prompts": {},
+  "sessions": {
+    "s_d0dca72ce51906": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c3c45053-e6d9-4bd2-b795-c9fae949669c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
