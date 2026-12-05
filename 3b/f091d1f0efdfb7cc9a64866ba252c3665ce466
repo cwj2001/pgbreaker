@@ -1,0 +1,23 @@
+.github/workflows/release.yml
+  s_d0dca72ce51906::t_e204fa251b7412 1-36,38-155,157-171,173-186,189-199,228-335,364-415
+  s_d0dca72ce51906::t_bffd62a9bd6d70 37,187-188
+  s_d0dca72ce51906::t_6c4ad075b7f520 156,172,200-227,336-363
+README.md
+  s_d0dca72ce51906::t_ca8577212a5a76 14-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3bf091d1f0efdfb7cc9a64866ba252c3665ce466",
+  "prompts": {},
+  "sessions": {
+    "s_d0dca72ce51906": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c3c45053-e6d9-4bd2-b795-c9fae949669c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
