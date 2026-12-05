@@ -1,0 +1,34 @@
+demo/README.md
+  s_d0dca72ce51906::t_cbf00ba3eba432 3,14
+  s_d0dca72ce51906::t_ca2ea5452fdaa6 7,10-11,16-19
+SECURITY.md
+  s_d0dca72ce51906::t_4136565ae4a700 12,14-15,17,21-23
+docs/architecture.md
+  s_d0dca72ce51906::t_6fedfc0a9a26e0 39
+  s_d0dca72ce51906::t_54593abfddb411 1,3,5,8-26,29,31-35,37,43-47,55,57,61,64,67,69,73-75
+CHANGELOG.md
+  s_d0dca72ce51906::t_c82ba86d5aa5ff 9,13-18
+docs/reference.md
+  s_d0dca72ce51906::t_8655ae9f2a1b1b 3,7,9-12,14,16,18,20,22,24,38,40-42,44-45,47,49,51,53,55,57,59,66-68,73-76,82-86,88,90-93,95,97,108,110,117-123,125,129,131,134-136,138,141,143,150,152-154,156,166,168
+README.md
+  s_d0dca72ce51906::t_8c2abb503e77f6 5,7,9,28,35,47,58,60,64,66-71,73,77-79
+  s_d0dca72ce51906::t_53c60addc2e51d 8,10,14,16,19-20,23,29-31,37-38,56-57,75
+CONTRIBUTING.md
+  s_d0dca72ce51906::t_ed7c32c75bc666 3,7,11,13-15,17,21-24,29-31,37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f8b916f450dca930e444c229696d5fdf815491df",
+  "prompts": {},
+  "sessions": {
+    "s_d0dca72ce51906": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c3c45053-e6d9-4bd2-b795-c9fae949669c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
