@@ -1,0 +1,24 @@
+src/core/pgb_atomic.h
+  h_e67542e3287ef7 1-380
+src/core/pgb_core.h
+  h_e67542e3287ef7 1-423
+src/core/pgb_ledger.c
+  h_e67542e3287ef7 1-199
+src/core/pgb_limiter.c
+  h_e67542e3287ef7 1-311
+src/core/pgb_matcher.c
+  h_e67542e3287ef7 1-271
+tests/core/test_pgb_core.c
+  h_e67542e3287ef7 1-1235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f8c4647eba259ff57f0b8794ceb7c8d3574f67b2",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
