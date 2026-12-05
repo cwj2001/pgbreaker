@@ -25,6 +25,16 @@ PGXS := $(shell $(PG_CONFIG) --pgxs 2>/dev/null)
 
 ifneq ($(strip $(PGXS)),)
 include $(PGXS)
+
+# Some RHEL/Rocky/Fedora PG packages embed -specs=/usr/lib/rpm/redhat/...
+# into PGXS CFLAGS/LDFLAGS without pulling in redhat-rpm-config. Strip any
+# -specs= argument whose file is absent so plain `make` works out of the box.
+MISSING_SPECS := $(foreach f,$(filter -specs=%,$(CFLAGS) $(LDFLAGS) $(LDFLAGS_SL)),$(if $(wildcard $(patsubst -specs=%,%,$(f))),,$(f)))
+ifneq ($(strip $(MISSING_SPECS)),)
+override CFLAGS := $(filter-out $(MISSING_SPECS),$(CFLAGS))
+override LDFLAGS := $(filter-out $(MISSING_SPECS),$(LDFLAGS))
+override LDFLAGS_SL := $(filter-out $(MISSING_SPECS),$(LDFLAGS_SL))
+endif
 else
 .PHONY: pgxs-missing clean
 pgxs-missing:
