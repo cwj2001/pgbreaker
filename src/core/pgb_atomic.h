@@ -38,14 +38,18 @@
 #elif defined(__GNUC__) || defined(__clang__)
 #define PGB_ALIGNAS(n) __attribute__((aligned(n)))
 #else
-#define PGB_ALIGNAS(n)
+#error "pgb_atomic.h requires C11 _Alignas or GCC/Clang __attribute__((aligned))"
 #endif
 
 /* -------------------------------------------------------------------------
- * Mode 1: PostgreSQL native atomics (PG 14 - 19)
+ * Mode 1: PostgreSQL native atomics (PG 14 - 18)
  * -------------------------------------------------------------------------
  */
 #if defined(PGB_USE_PG_ATOMICS)
+
+#ifdef PG_HAVE_ATOMIC_U64_SIMULATION
+#error "pgbreaker requires native lock-free 64-bit atomics (PG_HAVE_ATOMIC_U64_SIMULATION is unsupported)"
+#endif
 
 typedef struct pgb_atomic_u32
 {
@@ -75,7 +79,7 @@ pgb_atomic_load_acquire_u32(pgb_atomic_u32 *ptr)
 	uint32 val;
 
 	val = pg_atomic_read_u32(&ptr->pg);
-	pg_read_barrier();
+	pg_memory_barrier();
 	return (uint32_t) val;
 }
 
@@ -88,7 +92,7 @@ pgb_atomic_store_relaxed_u32(pgb_atomic_u32 *ptr, uint32_t val)
 static inline void
 pgb_atomic_store_release_u32(pgb_atomic_u32 *ptr, uint32_t val)
 {
-	pg_write_barrier();
+	pg_memory_barrier();
 	pg_atomic_write_u32(&ptr->pg, (uint32) val);
 }
 
@@ -128,7 +132,7 @@ pgb_atomic_load_acquire_u64(pgb_atomic_u64 *ptr)
 	uint64 val;
 
 	val = pg_atomic_read_u64(&ptr->pg);
-	pg_read_barrier();
+	pg_memory_barrier();
 	return (uint64_t) val;
 }
 
@@ -141,7 +145,7 @@ pgb_atomic_store_relaxed_u64(pgb_atomic_u64 *ptr, uint64_t val)
 static inline void
 pgb_atomic_store_release_u64(pgb_atomic_u64 *ptr, uint64_t val)
 {
-	pg_write_barrier();
+	pg_memory_barrier();
 	pg_atomic_write_u64(&ptr->pg, (uint64) val);
 }
 

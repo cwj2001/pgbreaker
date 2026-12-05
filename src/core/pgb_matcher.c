@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * pgb_matcher.c
- *    Backend-local read-only snapshot builder and deterministic O(1)
+ *    Backend-local read-only snapshot builder and deterministic expected O(1)
  *    integer-key rule matcher for pgbreaker.
  *
  * Zero postgres.h dependency (unless -DPGB_USE_PG_ATOMICS), zero malloc,
@@ -15,11 +15,14 @@
 
 #define PGB_MIN_BUCKET_CAP 32u
 
-static uint32_t
-pgb_calc_bucket_cap(uint32_t max_rules)
+uint32_t
+pgb_snapshot_bucket_cap(uint32_t max_rules)
 {
 	uint32_t target;
 	uint32_t cap;
+
+	if (max_rules == 0u || max_rules > PGB_MAX_RULES_LIMIT)
+		return 0u;
 
 	target = max_rules * 2u;
 	cap = PGB_MIN_BUCKET_CAP;
@@ -83,15 +86,48 @@ pgb_snapshot_required_bytes(uint32_t max_rules)
 	size_t   entries_bytes;
 	size_t   buckets_bytes;
 
-	if (max_rules == 0u || max_rules > PGB_MAX_RULES_LIMIT)
+	bucket_cap = pgb_snapshot_bucket_cap(max_rules);
+	if (bucket_cap == 0u)
 		return 0u;
 
-	bucket_cap = pgb_calc_bucket_cap(max_rules);
 	entries_bytes = pgb_align8((size_t) max_rules * sizeof(PgbRuleSpec));
 	buckets_bytes = (size_t) bucket_cap * sizeof(int32_t);
 
-	/* Include 8 bytes of alignment headroom for arbitrary caller buffers. */
+	/* Include 8 bytes of alignment headroom for arbitrary allocated buffers. */
 	return 8u + entries_bytes + buckets_bytes;
+}
+
+bool
+pgb_snapshot_init_typed(PgbLocalSnapshot *snap,
+						PgbRuleSpec *entries,
+						uint32_t max_rules,
+						int32_t *buckets,
+						uint32_t bucket_cap)
+{
+	uint32_t min_cap;
+	uint32_t i;
+
+	if (snap == NULL || entries == NULL || buckets == NULL)
+		return false;
+
+	min_cap = pgb_snapshot_bucket_cap(max_rules);
+	if (min_cap == 0u || bucket_cap < min_cap ||
+		(bucket_cap & (bucket_cap - 1u)) != 0u)
+		return false;
+
+	snap->cached_epoch = 0ULL;
+	snap->max_rules = max_rules;
+	snap->rule_count = 0u;
+	snap->bucket_cap = bucket_cap;
+	snap->bucket_mask = bucket_cap - 1u;
+	snap->present_mask = 0u;
+	snap->entries = entries;
+	snap->buckets = buckets;
+
+	for (i = 0u; i < bucket_cap; i++)
+		snap->buckets[i] = -1;
+
+	return true;
 }
 
 bool
@@ -107,13 +143,14 @@ pgb_snapshot_init(PgbLocalSnapshot *snap,
 	uintptr_t aligned_addr;
 	size_t    pad;
 	uint8_t  *base;
-	uint32_t  i;
 
-	if (snap == NULL || buf == NULL ||
-		max_rules == 0u || max_rules > PGB_MAX_RULES_LIMIT)
+	if (snap == NULL || buf == NULL)
 		return false;
 
-	bucket_cap = pgb_calc_bucket_cap(max_rules);
+	bucket_cap = pgb_snapshot_bucket_cap(max_rules);
+	if (bucket_cap == 0u)
+		return false;
+
 	entries_bytes = pgb_align8((size_t) max_rules * sizeof(PgbRuleSpec));
 	buckets_bytes = (size_t) bucket_cap * sizeof(int32_t);
 
@@ -124,39 +161,38 @@ pgb_snapshot_init(PgbLocalSnapshot *snap,
 	if (pad + entries_bytes + buckets_bytes > buf_size)
 		return false;
 
+	/*
+	 * Caller contract (ISO C99 6.5p6): `buf` must be untyped dynamically
+	 * allocated storage (malloc / MemoryContextAlloc).
+	 */
 	base = (uint8_t *) aligned_addr;
-	snap->cached_epoch = 0ULL;
-	snap->max_rules = max_rules;
-	snap->rule_count = 0u;
-	snap->bucket_cap = bucket_cap;
-	snap->bucket_mask = bucket_cap - 1u;
-	snap->present_mask = 0u;
-	snap->entries = (PgbRuleSpec *) (void *) base;
-	snap->buckets = (int32_t *) (void *) (base + entries_bytes);
-
-	for (i = 0u; i < bucket_cap; i++)
-		snap->buckets[i] = -1;
-
-	return true;
+	return pgb_snapshot_init_typed(snap,
+								   (PgbRuleSpec *) (void *) base,
+								   max_rules,
+								   (int32_t *) (void *) (base + entries_bytes),
+								   bucket_cap);
 }
 
-void
+bool
 pgb_snapshot_rebuild(PgbLocalSnapshot *snap,
 					 PgbRuleSlot *slots,
 					 uint32_t slot_count,
 					 uint64_t epoch)
 {
-	uint32_t i;
-	uint32_t idx;
-	uint32_t step;
-	int32_t  existing;
-	uint64_t gen;
+	uint32_t     i;
+	uint32_t     idx;
+	uint32_t     step;
+	int32_t      existing;
+	uint64_t     gen;
+	uint64_t     eval_st;
+	bool         complete;
+	bool         placed;
 	PgbRuleSpec *dst;
 
 	if (snap == NULL || snap->entries == NULL || snap->buckets == NULL)
-		return;
+		return false;
 
-	snap->cached_epoch = epoch;
+	snap->cached_epoch = 0ULL;
 	snap->rule_count = 0u;
 	snap->present_mask = 0u;
 
@@ -164,17 +200,26 @@ pgb_snapshot_rebuild(PgbLocalSnapshot *snap,
 		snap->buckets[i] = -1;
 
 	if (slots == NULL || slot_count == 0u)
-		return;
+	{
+		snap->cached_epoch = epoch;
+		return true;
+	}
 
+	complete = true;
 	for (i = 0u; i < slot_count; i++)
 	{
 		if (!slots[i].in_use)
+			continue;
+
+		eval_st = pgb_atomic_load_acquire_u64(&slots[i].eval_state);
+		if (pgb_unpack_eval_retired(eval_st))
 			continue;
 
 		gen = pgb_atomic_load_acquire_u64(&slots[i].rule_gen);
 		if ((uint32_t) gen == 0u)
 			continue;
 
+		placed = false;
 		idx = (uint32_t) pgb_hash_key(slots[i].key) & snap->bucket_mask;
 		for (step = 0u; step < snap->bucket_cap; step++)
 		{
@@ -182,7 +227,10 @@ pgb_snapshot_rebuild(PgbLocalSnapshot *snap,
 			if (existing < 0)
 			{
 				if (snap->rule_count >= snap->max_rules)
+				{
+					complete = false;
 					break;
+				}
 
 				dst = &snap->entries[snap->rule_count];
 				dst->key = slots[i].key;
@@ -198,6 +246,7 @@ pgb_snapshot_rebuild(PgbLocalSnapshot *snap,
 				snap->rule_count++;
 				snap->present_mask |=
 					(uint8_t) (1u << pgb_key_pattern(slots[i].key));
+				placed = true;
 				break;
 			}
 
@@ -215,12 +264,25 @@ pgb_snapshot_rebuild(PgbLocalSnapshot *snap,
 					dst->burst = slots[i].burst;
 					dst->shadow = slots[i].shadow;
 				}
+				placed = true;
 				break;
 			}
 
 			idx = (idx + 1u) & snap->bucket_mask;
 		}
+
+		if (!placed)
+			complete = false;
 	}
+
+	if (!complete)
+	{
+		snap->cached_epoch = 0ULL;
+		return false;
+	}
+
+	snap->cached_epoch = epoch;
+	return true;
 }
 
 const PgbRuleSpec *
