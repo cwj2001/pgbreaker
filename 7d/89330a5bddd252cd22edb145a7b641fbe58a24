@@ -1,0 +1,20 @@
+src/pg/pgb_api.c
+  h_e67542e3287ef7 1-677
+src/pg/pgb_hooks.c
+  h_e67542e3287ef7 1-656
+src/pg/pgb_pg.h
+  h_e67542e3287ef7 1-154
+src/pg/pgb_shmem.c
+  h_e67542e3287ef7 1-627
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7d89330a5bddd252cd22edb145a7b641fbe58a24",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
