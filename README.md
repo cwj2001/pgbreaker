@@ -11,7 +11,9 @@ A minimal, lock-free circuit breaker and SQL concurrency/QPS limiter for Postgre
 
 ## Installation
 
-Requires PostgreSQL 14–18 server development headers (`postgresql-server-devel` or `postgresql-server-dev-*`) and GCC or Clang.
+Prebuilt PGDG `.deb` (Debian 12+ / Ubuntu 24.04+) and EL9 `.rpm` packages for PostgreSQL 14–18, along with the PGXN source `.zip` and `SHA256SUMS.txt`, are published on [GitHub Releases](https://github.com/cwj2001/pgbreaker/releases).
+
+To build from source (requires PostgreSQL 14–18 server development headers — `postgresql-server-devel` or `postgresql-server-dev-*` — and GCC or Clang):
 
 ```bash
 git clone https://github.com/cwj2001/pgbreaker.git

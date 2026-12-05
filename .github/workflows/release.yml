@@ -1,0 +1,415 @@
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve and validate tag syntax
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid release tag '$TAG' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify tag matches pgbreaker.control, META.json, and SQL script
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          git rev-parse --verify "refs/tags/${TAG}" >/dev/null
+
+          CTRL_VER="$(awk -F"'" '/^default_version[[:space:]]*=/{print $2; exit}' pgbreaker.control)"
+          if [ "$CTRL_VER" != "$VERSION" ]; then
+            echo "ERROR: pgbreaker.control default_version ('$CTRL_VER') != '$VERSION'" >&2
+            exit 1
+          fi
+
+          META_VER="$(python3 -c 'import json; d = json.load(open("META.json")); print(d["version"]); assert d["provides"]["pgbreaker"]["version"] == d["version"]')"
+          if [ "$META_VER" != "$VERSION" ]; then
+            echo "ERROR: META.json version ('$META_VER') != '$VERSION'" >&2
+            exit 1
+          fi
+
+          if [ ! -f "sql/pgbreaker--${VERSION}.sql" ]; then
+            echo "ERROR: Missing sql/pgbreaker--${VERSION}.sql" >&2
+            exit 1
+          fi
+          echo "Validated tag=${TAG} version=${VERSION}"
+
+  pgxn-zip:
+    name: PGXN Source Archive
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Build and verify PGXN source zip
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ZIP_NAME="pgbreaker-${VERSION}.zip"
+          git archive --format=zip --prefix="pgbreaker-${VERSION}/" -o "$ZIP_NAME" HEAD
+
+          LISTING="$(unzip -Z1 "$ZIP_NAME")"
+          for req in \
+            "pgbreaker-${VERSION}/META.json" \
+            "pgbreaker-${VERSION}/pgbreaker.control" \
+            "pgbreaker-${VERSION}/sql/pgbreaker--${VERSION}.sql" \
+            "pgbreaker-${VERSION}/Makefile" \
+            "pgbreaker-${VERSION}/src/core/pgb_core.h" \
+            "pgbreaker-${VERSION}/src/pg/pgb_pg.h" \
+            "pgbreaker-${VERSION}/LICENSE" \
+            "pgbreaker-${VERSION}/README.md"; do
+            if ! printf '%s\n' "$LISTING" | grep -Fxq "$req"; then
+              echo "ERROR: Missing required archive entry: $req" >&2
+              exit 1
+            fi
+          done
+          ls -lh "$ZIP_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pgxn-zip
+          path: pgbreaker-${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+
+  deb:
+    name: Debian 12 .deb (PG ${{ matrix.pg }}, amd64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['14', '15', '16', '17', '18']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install PGDG bookworm toolchain for PG ${{ matrix.pg }}
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          PG: ${{ matrix.pg }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release build-essential dpkg-dev postgresql-common
+          /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          apt-get install -y --no-install-recommends \
+            "postgresql-${PG}" "postgresql-server-dev-${PG}"
+
+      - name: Build and package .deb
+        env:
+          PG: ${{ matrix.pg }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          PG_CONFIG="/usr/lib/postgresql/${PG}/bin/pg_config"
+          make PG_CONFIG="$PG_CONFIG" with_llvm=no
+
+          STAGE="/tmp/deb-stage-${PG}"
+          rm -rf "$STAGE"
+          make PG_CONFIG="$PG_CONFIG" with_llvm=no DESTDIR="$STAGE" install
+
+          install -D -m 644 LICENSE "$STAGE/usr/share/doc/postgresql-${PG}-pgbreaker/copyright"
+          mkdir -p "$STAGE/DEBIAN"
+          chmod 0755 "$STAGE/DEBIAN"
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: postgresql-${PG}-pgbreaker
+          Version: ${VERSION}-1.pgdg120+1
+          Section: database
+          Priority: optional
+          Architecture: amd64
+          Maintainer: cwj2001 <2965241316@qq.com>
+          Homepage: https://github.com/cwj2001/pgbreaker
+          Depends: postgresql-${PG}, libc6
+          Description: Minimal, lock-free circuit breaker and SQL limiter for PostgreSQL ${PG}
+           pgbreaker is a Pure C99 PostgreSQL extension providing lock-free
+           integer-key (query_id, db, role) circuit breaking, concurrency limiting,
+           and GCRA smooth QPS rate limiting with node-local atomic persistence
+           and read-only hot-standby support.
+          EOF
+          chmod 0644 "$STAGE/DEBIAN/control"
+
+          DEB_FILE="postgresql-${PG}-pgbreaker_${VERSION}-1.pgdg120+1_amd64.deb"
+          dpkg-deb --build --root-owner-group "$STAGE" "$DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -c "$DEB_FILE"
+          make PG_CONFIG="$PG_CONFIG" with_llvm=no clean
+
+      - name: Smoke-test installed .deb on real PostgreSQL ${{ matrix.pg }}
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          PG: ${{ matrix.pg }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          DEB_FILE="postgresql-${PG}-pgbreaker_${VERSION}-1.pgdg120+1_amd64.deb"
+          install -m 0644 "./${DEB_FILE}" "/tmp/${DEB_FILE}"
+          apt-get install -y "/tmp/${DEB_FILE}"
+
+          test -f "/usr/lib/postgresql/${PG}/lib/pgbreaker.so"
+          test -f "/usr/share/postgresql/${PG}/extension/pgbreaker.control"
+          test -f "/usr/share/postgresql/${PG}/extension/pgbreaker--${VERSION}.sql"
+
+          PGDATA_TMP="/tmp/pgsmoke-deb-${PG}"
+          SOCK_TMP="/tmp/pgsock-deb-${PG}"
+          rm -rf "$PGDATA_TMP" "$SOCK_TMP"
+          mkdir -p "$PGDATA_TMP" "$SOCK_TMP"
+          chown postgres:postgres "$PGDATA_TMP" "$SOCK_TMP"
+
+          export PG PGDATA_TMP SOCK_TMP
+          su -s /bin/bash postgres <<'EOSU'
+          set -euo pipefail
+          PGBIN="/usr/lib/postgresql/${PG}/bin"
+          "$PGBIN/initdb" -D "$PGDATA_TMP" --auth=trust >/dev/null
+          {
+            echo "listen_addresses = ''"
+            echo "unix_socket_directories = '${SOCK_TMP}'"
+            echo "shared_preload_libraries = 'pgbreaker'"
+          } >> "${PGDATA_TMP}/postgresql.conf"
+          trap '"$PGBIN/pg_ctl" -D "$PGDATA_TMP" -m immediate stop >/dev/null 2>&1 || true' EXIT
+          "$PGBIN/pg_ctl" -D "$PGDATA_TMP" -l "/tmp/pgsmoke-deb-${PG}.log" -w start >/dev/null
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgbreaker;"
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE app_user LOGIN;"
+          QID="$("$PGBIN/psql" -h "$SOCK_TMP" -U app_user -d postgres -tAq -v ON_ERROR_STOP=1 \
+            -c "EXPLAIN (VERBOSE) SELECT 42 AS deb_smoke;" \
+            | awk -F': ' '/Query Identifier:/ {print $2; exit}')"
+          test -n "$QID"
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 \
+            -c "SELECT pgbreaker.trip(query_id => ${QID});" >/dev/null
+          RC=0
+          ERR="$("$PGBIN/psql" -h "$SOCK_TMP" -U app_user -d postgres -v VERBOSITY=verbose -v ON_ERROR_STOP=1 \
+            -c "SELECT 42 AS deb_smoke;" 2>&1)" || RC=$?
+          echo "$ERR"
+          test "$RC" -ne 0
+          printf '%s\n' "$ERR" | grep -q '53P01'
+          "$PGBIN/pg_ctl" -D "$PGDATA_TMP" -w stop >/dev/null
+          EOSU
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-pg-${{ matrix.pg }}
+          path: postgresql-${{ matrix.pg }}-pgbreaker_${{ needs.prepare.outputs.version }}-1.pgdg120+1_amd64.deb
+          if-no-files-found: error
+
+  rpm:
+    name: EL9 .rpm (PG ${{ matrix.pg }}, x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: rockylinux:9
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['14', '15', '16', '17', '18']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install PGDG EL9 toolchain for PG ${{ matrix.pg }}
+        env:
+          PG: ${{ matrix.pg }}
+        run: |
+          dnf -y install dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+          dnf -qy module disable postgresql
+          dnf -y install "postgresql${PG}-server" "postgresql${PG}-devel" rpm-build gcc make
+
+      - name: Build .rpm via rpmbuild
+        env:
+          PG: ${{ matrix.pg }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          TOPDIR="/tmp/rpmbuild-${PG}"
+          rm -rf "$TOPDIR"
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES/src,SPECS,SRPMS}
+          cp -a Makefile pgbreaker.control LICENSE sql src "$TOPDIR/SOURCES/src/"
+
+          cat > "$TOPDIR/SPECS/pgbreaker.spec" <<'EOF'
+          %global debug_package %{nil}
+          %global pgdir /usr/pgsql-%{pg_major}
+
+          Name:           pgbreaker_%{pg_major}
+          Version:        %{pkg_version}
+          Release:        1PGDG.el9
+          Summary:        Minimal, lock-free circuit breaker and SQL concurrency/QPS limiter for PostgreSQL %{pg_major}
+          License:        PostgreSQL
+          URL:            https://github.com/cwj2001/pgbreaker
+          Requires:       postgresql%{pg_major}-server
+
+          %description
+          pgbreaker is a Pure C99 PostgreSQL extension providing lock-free
+          integer-key (query_id, db, role) circuit breaking, concurrency limiting,
+          and GCRA smooth QPS rate limiting with node-local atomic persistence
+          and read-only hot-standby support.
+
+          %prep
+          rm -rf pgbreaker-%{version}
+          cp -a "%{_sourcedir}/src" pgbreaker-%{version}
+
+          %build
+          make -C pgbreaker-%{version} PG_CONFIG="%{pgdir}/bin/pg_config" with_llvm=no clean
+          make -C pgbreaker-%{version} PG_CONFIG="%{pgdir}/bin/pg_config" with_llvm=no
+
+          %install
+          rm -rf %{buildroot}
+          make -C pgbreaker-%{version} PG_CONFIG="%{pgdir}/bin/pg_config" with_llvm=no DESTDIR="%{buildroot}" install
+
+          %files
+          %license pgbreaker-%{version}/LICENSE
+          %{pgdir}/lib/pgbreaker.so
+          %{pgdir}/share/extension/pgbreaker.control
+          %{pgdir}/share/extension/pgbreaker--%{version}.sql
+          EOF
+
+          rpmbuild -bb \
+            --define "_topdir $TOPDIR" \
+            --define "pg_major ${PG}" \
+            --define "pkg_version ${VERSION}" \
+            "$TOPDIR/SPECS/pgbreaker.spec"
+
+          RPM_FILE="pgbreaker_${PG}-${VERSION}-1PGDG.el9.x86_64.rpm"
+          cp "$TOPDIR/RPMS/x86_64/${RPM_FILE}" "./${RPM_FILE}"
+          rpm -qip "./${RPM_FILE}"
+          rpm -qlp "./${RPM_FILE}"
+
+      - name: Smoke-test installed .rpm on real PostgreSQL ${{ matrix.pg }}
+        env:
+          PG: ${{ matrix.pg }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          RPM_FILE="pgbreaker_${PG}-${VERSION}-1PGDG.el9.x86_64.rpm"
+          dnf -y install "./${RPM_FILE}"
+
+          test -f "/usr/pgsql-${PG}/lib/pgbreaker.so"
+          test -f "/usr/pgsql-${PG}/share/extension/pgbreaker.control"
+          test -f "/usr/pgsql-${PG}/share/extension/pgbreaker--${VERSION}.sql"
+
+          PGDATA_TMP="/tmp/pgsmoke-rpm-${PG}"
+          SOCK_TMP="/tmp/pgsock-rpm-${PG}"
+          rm -rf "$PGDATA_TMP" "$SOCK_TMP"
+          mkdir -p "$PGDATA_TMP" "$SOCK_TMP"
+          chown postgres:postgres "$PGDATA_TMP" "$SOCK_TMP"
+
+          export PG PGDATA_TMP SOCK_TMP
+          su -s /bin/bash postgres <<'EOSU'
+          set -euo pipefail
+          PGBIN="/usr/pgsql-${PG}/bin"
+          "$PGBIN/initdb" -D "$PGDATA_TMP" --auth=trust >/dev/null
+          {
+            echo "listen_addresses = ''"
+            echo "unix_socket_directories = '${SOCK_TMP}'"
+            echo "shared_preload_libraries = 'pgbreaker'"
+          } >> "${PGDATA_TMP}/postgresql.conf"
+          trap '"$PGBIN/pg_ctl" -D "$PGDATA_TMP" -m immediate stop >/dev/null 2>&1 || true' EXIT
+          "$PGBIN/pg_ctl" -D "$PGDATA_TMP" -l "/tmp/pgsmoke-rpm-${PG}.log" -w start >/dev/null
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgbreaker;"
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE app_user LOGIN;"
+          QID="$("$PGBIN/psql" -h "$SOCK_TMP" -U app_user -d postgres -tAq -v ON_ERROR_STOP=1 \
+            -c "EXPLAIN (VERBOSE) SELECT 42 AS rpm_smoke;" \
+            | awk -F': ' '/Query Identifier:/ {print $2; exit}')"
+          test -n "$QID"
+          "$PGBIN/psql" -h "$SOCK_TMP" -d postgres -v ON_ERROR_STOP=1 \
+            -c "SELECT pgbreaker.trip(query_id => ${QID});" >/dev/null
+          RC=0
+          ERR="$("$PGBIN/psql" -h "$SOCK_TMP" -U app_user -d postgres -v VERBOSITY=verbose -v ON_ERROR_STOP=1 \
+            -c "SELECT 42 AS rpm_smoke;" 2>&1)" || RC=$?
+          echo "$ERR"
+          test "$RC" -ne 0
+          printf '%s\n' "$ERR" | grep -q '53P01'
+          "$PGBIN/pg_ctl" -D "$PGDATA_TMP" -w stop >/dev/null
+          EOSU
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-pg-${{ matrix.pg }}
+          path: pgbreaker_${{ matrix.pg }}-${{ needs.prepare.outputs.version }}-1PGDG.el9.x86_64.rpm
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release Upload
+    needs: [prepare, pgxn-zip, deb, rpm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cd dist
+          FILES="$(LC_ALL=C ls -1 "pgbreaker-${VERSION}.zip" postgresql-*-pgbreaker_*.deb pgbreaker_*.rpm)"
+          COUNT="$(printf '%s\n' "$FILES" | wc -l)"
+          if [ "$COUNT" -ne 11 ]; then
+            echo "ERROR: Expected 11 release packages, found $COUNT:" >&2
+            printf '%s\n' "$FILES" >&2
+            exit 1
+          fi
+          printf '%s\n' "$FILES" | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "pgbreaker ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi
