@@ -8,7 +8,7 @@ Write all source code, comments, error messages, SQL definitions and comments, t
 
 `pgbreaker` is a minimal, lock-free PostgreSQL circuit breaker and SQL concurrency/QPS limiter in Pure C99 + PGXS.
 
-- **Kernel scope**: implement only fast-fail integer-key `(query_id, db_oid, role_oid)` concurrency/trip control, lock-free GCRA QPS limiting, and (v0.2) explicit opt-in adaptive shedding. Leave SQL auditing, string/regex/AST matching, wait queues, cross-node rule sync, business scoring, and TTL scheduling to proxies or external control planes.
+- **Kernel scope**: implement only fast-fail integer-key `(query_id, db_oid, role_oid)` concurrency/trip control and lock-free GCRA QPS limiting. Leave adaptive heuristics, SQL auditing, string/regex/AST matching, wait queues, cross-node rule sync, business scoring, and TTL scheduling to proxies or external control planes.
 - **Hard core seam**: keep `src/core/` free of `postgres.h` and PG headers so it compiles standalone under ASan, UBSan, and TSan. Keep `src/pg/` as a thin adapter for PG hooks, fixed shared memory, atomic file persistence, and SQL functions.
 - **Hot-path budget**: execute `ExecutorStart`/`ExecutorEnd` with zero `LWLock` acquisitions, zero `malloc`/`palloc`, and zero string operations; read a backend-local snapshot refreshed only on `rule_epoch` change, and read `CLOCK_MONOTONIC` only when the matched rule sets `max_qps > 0`.
 - **Node-local state**: persist rules atomically to `$PGDATA/pg_stat/pgbreaker.rules` (temp file + `fsync` + `rename` with CRC32C) without a Background Worker, SPI, or catalog table writes, so primary and read-only hot standby nodes both support immediate local `trip()` and restart recovery.

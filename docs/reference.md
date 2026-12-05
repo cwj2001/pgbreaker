@@ -27,7 +27,7 @@ All objects live in the non-relocatable `pgbreaker` schema.
 pgbreaker.trip(query_id bigint) RETURNS integer
 ```
 
-Emergency one-shot circuit breaker. Upserts `(query_id, 0, 0)` with `max_concurrency = 0`, `max_qps = -1`, `burst = 0`, `shadow = false`, persists atomically, and returns `rule_id`.
+Emergency one-shot circuit breaker. Upserts `(query_id, 0, 0)` with `max_concurrency = 0`, `max_qps = -1`, `burst = 0`, `shadow = false`, persists atomically, and returns `rule_id`. Rejects `query_id = 0` with `22023` to prevent accidental instance-wide blackouts (use `pgbreaker.set_rule(query_id => 0, max_concurrency => 0)` if you intentionally want an instance-wide wildcard trip).
 
 ### `pgbreaker.set_rule`
 
@@ -121,8 +121,17 @@ Returns a single summary row (backed by `pgbreaker.status_view()`):
 
 ## Privilege Model
 
+- **Preload requirement**: all functions and views (`pgbreaker.rules`, `pgbreaker.status`) require `shared_preload_libraries = 'pgbreaker'` and raise `ERROR 55000: pgbreaker must be loaded via shared_preload_libraries` if invoked without preloading.
 - **Mutating control functions** (`trip`, `set_rule`, `remove_rule`, `clear_rules`, `reset_stats`) have `EXECUTE` revoked from `PUBLIC` in SQL **and** enforce `if (!superuser())` in C. Even if `GRANT EXECUTE` is issued manually, non-superusers cannot mutate rules.
 - **Observability views** (`pgbreaker.rules`, `pgbreaker.status`) grant `USAGE` on schema `pgbreaker` and `SELECT` to `PUBLIC`, enabling unprivileged monitoring agents (such as Prometheus `postgres_exporter`).
+
+---
+
+## Statement Scope (`ProcessUtility` Exclusion)
+
+`pgbreaker` attaches to PostgreSQL executor hooks (`ExecutorStart` / `ExecutorEnd`). It intercepts planner/executor statements (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `PREPARE`/`EXECUTE`, and the query execution phase of `COPY (SELECT ...)`, `CREATE TABLE AS`, and `REFRESH MATERIALIZED VIEW`).
+
+Pure utility commands (`VACUUM`, `ANALYZE`, `CREATE INDEX`, DDL, `COPY table`) execute through `ProcessUtility` and are intentionally excluded so routine maintenance and recovery operations are never blocked.
 
 ---
 
@@ -218,3 +227,7 @@ The rule applies only to that standby and survives standby restarts automaticall
 - Every mutating call writes `$PGDATA/pg_stat/pgbreaker.rules.tmp`, calls `pg_fsync`, and atomically renames it into `$PGDATA/pg_stat/pgbreaker.rules` with a 20-byte magic/version/CRC32C header and fixed 40-byte records.
 - On restart, `shmem_startup_hook` reloads all rules before PostgreSQL accepts client connections.
 - If the file is missing, truncated, corrupt (CRC32C mismatch), or has an incompatible version, `pgbreaker` logs a `WARNING` and starts cleanly with zero rules (**Fail-Open**)—it never blocks PostgreSQL startup.
+
+### 5. `DROP EXTENSION pgbreaker` Semantics
+
+`DROP EXTENSION pgbreaker` drops only the SQL functions and views in the current database. Because active rules live in instance-wide shared memory and `$PGDATA/pg_stat/pgbreaker.rules`, existing rules remain enforced until you run `SELECT pgbreaker.clear_rules()` before dropping, bypass with `pgbreaker.enabled = off`, or remove `pgbreaker` from `shared_preload_libraries` and restart PostgreSQL.

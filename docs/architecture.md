@@ -64,7 +64,7 @@
 
 ## Safety Invariants
 
-1. **No self-lock**: unconditionally exempts `superuser()`, `pg_use_reserved_connections` members (PG 16+, cached with `AUTHOID`/`AUTHMEMMEMROLE`/`AUTHMEMROLEMEM` syscache invalidation), `IsParallelWorker()`, `EXEC_FLAG_EXPLAIN_ONLY`, bootstrap mode, and nested statements (`nesting_level > 0`). `pgbreaker.enabled = off` (`SIGHUP`) provides instant bypass.
+1. **No self-lock**: unconditionally exempts `superuser()`, `pg_use_reserved_connections` members (PG 16+, cached with `AUTHOID`/`AUTHMEMMEMROLE`/`AUTHMEMROLEMEM` syscache invalidation), `IsParallelWorker()`, `EXEC_FLAG_EXPLAIN_ONLY`, bootstrap mode, nested statements (`nesting_level > 0`), and pure `ProcessUtility` maintenance/DDL commands (`VACUUM`, `ANALYZE`, `CREATE INDEX`, etc.). `pgbreaker.enabled = off` (`SIGHUP`) provides instant bypass.
 2. **Zero slot leaks**: triple-exit unwinding (`ExecutorEnd`, xact/subxact callbacks, `before_shmem_exit`) with packed `rule_gen` validation and saturating decrement.
 3. **Fail-Open**: corrupt/missing state files never prevent PostgreSQL startup; ledger overflow fails open; reject logging is atomically capped at `10` lines/second.
 4. **Standby-safe control plane**: node-local shmem + file persistence lets read-only standbys run `trip()` / `set_rule()` locally without touching the primary.
@@ -114,13 +114,13 @@ make PG_CONFIG=/usr/pgsql-16/bin/pg_config && sudo make PG_CONFIG=/usr/pgsql-16/
   - Clang 21.1.8 TSan (`-std=c99`) including 64-worker + control-plane churner stress test (`rule_gen` bumps, `reset_stats`, concurrency/trip/shadow/GCRA, subxact & full drains, double-release probes) asserting final `active_count == 0`
   - GCC 11.5.0 `-O2` Release (`-std=c99`)
   - Clang 21.1.8 C11 `<stdatomic.h>` ASan + UBSan and TSan
-- **PostgreSQL 16.16 integration, chaos & standby suite (`tests/pg/run_pg_tests.sh`)**: **11/11 suites, 134 assertions, 0 slot leaks**:
-  1. Control API (`CREATE EXTENSION pgbreaker`, `trip`, `set_rule` upsert, `remove_rule`, `clear_rules`, `reset_stats` preserving live `active_count = 1`, `rules` & `status` views)
+- **PostgreSQL 16.16 integration, chaos & standby suite (`tests/pg/run_pg_tests.sh`)**: **11/11 suites, 144 assertions, 0 slot leaks** (`SKIP_BENCH=1`: **10/10 suites, 139 assertions in ~12 s**):
+  1. Control API (`CREATE EXTENSION pgbreaker`, `trip`, `trip(0)` rejection with `22023`, `set_rule` upsert, `remove_rule`, `clear_rules`, `reset_stats` preserving live `active_count = 1`, `rules` & `status` views, dropped-role `NULL` rendering, and un-preloaded `55000` errors on functions & views)
   2. Enforcement (`SQLSTATE 53P01` + `DETAIL`) vs per-rule and `SIGHUP` global `shadow` + rate-limited reject logging (`10/30` logged in `< 1s`)
   3. `SIGHUP` emergency bypass (`pgbreaker.enabled = off / on`)
   4. Non-superuser enforcement, `superuser()` / `pg_use_reserved_connections` (live `GRANT`/`REVOKE` invalidation) / `EXPLAIN`-only / parallel worker exemptions, C-level `superuser()` enforcement even after `GRANT EXECUTE`, and `(q,d,r) > (q,0,0)` precedence
   5. Concurrency enforcement (`max_concurrency = 2`, 3rd parallel session rejected in `18 ms`, final `active_count = 0`)
-  6. Zero-leak chaos: divide-by-zero `ERROR`, `statement_timeout`, `pg_cancel_backend`, `pg_terminate_backend`, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`/cursors, depth-6 PL/pgSQL recursion with `EXCEPTION` under `max_concurrency = 1`, mid-flight `rule_gen` bump (all `active_count == 0`)
+  6. Zero-leak chaos: divide-by-zero `ERROR`, `statement_timeout`, `pg_cancel_backend`, `pg_terminate_backend`, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, out-of-order multi-cursor close, depth-6 PL/pgSQL recursion with `EXCEPTION` under `max_concurrency = 1`, mid-flight `rule_gen` bump (all `active_count == 0`)
   7. Extended Query Protocol (`\bind`) & `PREPARE`/`EXECUTE` cached generic plan interception
   8. GCRA QPS rate limiting (`5 QPS`, `burst = 3`) and concurrency rollback on GCRA reject (`active_count == 0`)
   9. Restart persistence (`pg_ctl restart`) + Fail-Open startup on CRC32C-corrupted and truncated state files (`WARNING` logged, clean startup with 0 rules)

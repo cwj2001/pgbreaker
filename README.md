@@ -1,5 +1,7 @@
 # pgbreaker
 
+[![CI](https://github.com/cwj2001/pgbreaker/actions/workflows/ci.yml/badge.svg)](https://github.com/cwj2001/pgbreaker/actions/workflows/ci.yml)
+
 A minimal, lock-free circuit breaker and SQL concurrency/QPS limiter for PostgreSQL 14–19, written in Pure C99 + PGXS.
 
 - **Instant circuit breaking & rate limiting**: cap concurrency (`0` for immediate fast-fail) or smooth QPS (GCRA) by integer `(query_id, db, role)` across Simple, Extended, and `PREPARE`/`EXECUTE` queries.
@@ -93,6 +95,7 @@ Observed `+1.7%`–`+7.2%` deltas on a single-host 10s run reflect normal CPU fr
 
 - [SQL, GUC & Operations Reference](docs/reference.md) — full API signatures, matching precedence, error codes, and operational playbooks.
 - [Architecture, Safety & Verification](docs/architecture.md) — lock-free engine design, safety invariants, non-goals, and test suites.
+- [30-Second Chaos Demo](demo/README.md) — reproducible Docker Compose demo showing live `pgbreaker.trip()` recovery under connection starvation.
 
 ## License
 

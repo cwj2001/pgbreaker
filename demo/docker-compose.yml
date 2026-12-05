@@ -1,0 +1,26 @@
+services:
+  pg:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_password
+      POSTGRES_DB: demo
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pgbreaker
+      - -c
+      - compute_query_id=on
+      - -c
+      - max_connections=14
+      - -c
+      - superuser_reserved_connections=4
+    ports:
+      - "${PGBREAKER_DEMO_PORT:-54329}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d demo"]
+      interval: 1s
+      timeout: 3s
+      retries: 20

@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  core-sanitizers:
+    name: Core Engine (ASan/UBSan, TSan, Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang gcc make
+
+      - name: Run standalone core tests (ASan+UBSan, TSan, Release)
+        run: make test-core
+
+  pg-integration:
+    name: PostgreSQL ${{ matrix.pg }} Integration & Chaos
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['14', '15', '16', '17', '18']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg }} from PGDG
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release gcc make python3 postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends \
+            "postgresql-${{ matrix.pg }}" \
+            "postgresql-server-dev-${{ matrix.pg }}"
+          sudo service postgresql stop || true
+
+      - name: Build and install pgbreaker (PG ${{ matrix.pg }})
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+        run: |
+          make PG_CONFIG="$PG_CONFIG" with_llvm=no
+          sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
+
+      - name: Run PostgreSQL integration, chaos, and standby tests
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          SKIP_BENCH: '1'
+        run: |
+          export PATH="/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH"
+          make PG_CONFIG="$PG_CONFIG" test-pg
