@@ -1,0 +1,34 @@
+.github/workflows/ci.yml
+  h_e67542e3287ef7 1-67
+AGENTS.md
+  h_e67542e3287ef7 11
+META.json
+  h_e67542e3287ef7 1-51
+README.md
+  h_e67542e3287ef7 3-4,98
+demo/Dockerfile
+  h_e67542e3287ef7 1-17
+demo/README.md
+  h_e67542e3287ef7 1-25
+demo/docker-compose.yml
+  h_e67542e3287ef7 1-26
+demo/init.sql
+  h_e67542e3287ef7 1-14
+demo/run_demo.sh
+  h_e67542e3287ef7 1-145
+docs/architecture.md
+  h_e67542e3287ef7 67,117-118,123
+docs/reference.md
+  h_e67542e3287ef7 30,124,130-137,230-233
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0982a6b8bb2016b9ce8ee81363547238ea30501d",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
