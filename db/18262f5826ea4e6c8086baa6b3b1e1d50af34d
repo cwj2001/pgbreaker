@@ -1,0 +1,28 @@
+SECURITY.md
+  s_d0dca72ce51906::t_f02a5c5f71d2f2 1-33
+.github/workflows/ci.yml
+  s_d0dca72ce51906::t_e265f765d86a31 83-95
+docs/architecture.md
+  s_d0dca72ce51906::t_d56786da8bd08c 104-105,117,119-120,124,127,129
+README.md
+  s_d0dca72ce51906::t_ddf72bb3aada65 24
+CHANGELOG.md
+  s_d0dca72ce51906::t_677f1be77aab74 31
+  s_d0dca72ce51906::t_d595a4caa2f93b 1-30,32-33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "db18262f5826ea4e6c8086baa6b3b1e1d50af34d",
+  "prompts": {},
+  "sessions": {
+    "s_d0dca72ce51906": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c3c45053-e6d9-4bd2-b795-c9fae949669c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
