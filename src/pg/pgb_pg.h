@@ -2,7 +2,7 @@
  *
  * pgb_pg.h
  *    Internal PostgreSQL adapter declarations and version compatibility
- *    macros shared across src/pg/ source files (PG 14 - 19).
+ *    macros shared across src/pg/ source files (PG 14 - 18).
  *
  * Copyright (c) 2026, pgbreaker contributors
  *
@@ -16,6 +16,7 @@
 
 #include "pgb_core.h"
 
+#include "catalog/pg_authid_d.h"
 #include "pgstat.h"
 #include "port/pg_crc32c.h"
 #include "storage/lwlock.h"
@@ -46,25 +47,20 @@
 #define PGB_ERRCODE_REJECTED        MAKE_SQLSTATE('5', '3', 'P', '0', '1')
 
 /* -------------------------------------------------------------------------
- * PostgreSQL 14 - 19 Version Compatibility Macros
+ * PostgreSQL 14 - 18 Version Compatibility Macros
  * -------------------------------------------------------------------------
  */
 #if PG_VERSION_NUM >= 150000
-#define PGB_HAS_SHMEM_REQUEST_HOOK   1
+#define PGB_HAS_SHMEM_REQUEST_HOOK    1
 #define PGB_HAS_INIT_MATERIALIZED_SRF 1
 #else
-#define PGB_HAS_SHMEM_REQUEST_HOOK   0
+#define PGB_HAS_SHMEM_REQUEST_HOOK    0
 #define PGB_HAS_INIT_MATERIALIZED_SRF 0
 #endif
 
-#if PG_VERSION_NUM >= 160000
-#include "catalog/pg_authid_d.h"
-#ifdef ROLE_PG_USE_RESERVED_CONNECTIONS
+#if PG_VERSION_NUM >= 160000 && defined(ROLE_PG_USE_RESERVED_CONNECTIONS)
 #define PGB_HAS_RESERVED_CONNECTIONS_ROLE 1
-#endif
-#endif
-
-#ifndef PGB_HAS_RESERVED_CONNECTIONS_ROLE
+#else
 #define PGB_HAS_RESERVED_CONNECTIONS_ROLE 0
 #endif
 
@@ -74,25 +70,28 @@
  */
 typedef struct PgbShmemHeader
 {
-	/* Cacheline 0: control-plane locks and static configuration. */
-	LWLock         *lock;          /* protects rule table & snapshot rebuild */
-	LWLock         *persist_lock;  /* serializes mutations & atomic disk save */
+	/* Cacheline 0: control-plane locks and configuration. */
+	LWLock         *lock;                       /* short rule-table & snapshot lock */
+	LWLock         *persist_lock;               /* serializes atomic disk persistence */
 	uint32_t        max_rules;
 	uint32_t        next_rule_id;
+	bool            persist_truncated;          /* lock: startup file > max_rules */
+	bool            persist_save_pending;       /* lock: explicit mutation awaiting save */
+	bool            persist_parent_sync_pending;/* persist_lock: $PGDATA dir needs fsync */
 
 	/* Cacheline 1: hot read-mostly atomics checked on every query. */
 	PGB_ALIGNAS(PGB_CACHELINE_SIZE)
-	pgb_atomic_u64  rule_epoch;    /* incremented on every rule mutation */
-	pgb_atomic_u32  rule_count;    /* active rule count; 0 => <5ns bypass */
+	pgb_atomic_u64  rule_epoch;        /* incremented on every rule mutation */
+	pgb_atomic_u64  persisted_epoch;   /* last rule_epoch durably persisted */
+	pgb_atomic_u32  rule_count;        /* active rule count; 0 => fast skip */
 
 	/* Cacheline 2: isolated reject log rate-limiter (no false sharing). */
 	PGB_ALIGNAS(PGB_CACHELINE_SIZE)
-	pgb_atomic_u64  last_log_window_sec;
-	pgb_atomic_u32  log_window_count;
+	pgb_atomic_u64  log_window_state;  /* packed (sec48 << 16) | count16 */
 } PgbShmemHeader;
 
 /* -------------------------------------------------------------------------
- * On-Disk Persistence Record Format (fixed-width, zero implicit padding)
+ * On-Disk Persistence Record Format (native-endian, fixed-width, zero pad)
  * -------------------------------------------------------------------------
  */
 typedef struct PgbPersistHeader
@@ -145,10 +144,6 @@ extern PgbRuleSlot    *pgb_slots;
 extern Size pgb_shmem_size(int max_rules);
 extern void pgb_shmem_install_hooks(void);
 extern PgbLocalSnapshot *pgb_snapshot_get(bool force_refresh);
-extern uint32_t pgb_collect_persist_rules_locked(PgbPersistRule *out_rules,
-												 uint32_t *out_next_rule_id);
-extern void pgb_persist_save_rules(const PgbPersistRule *rules,
-								   uint32_t rule_count,
-								   uint32_t next_rule_id);
+extern void pgb_persist_flush(uint64_t target_epoch);
 
 #endif /* PGB_PG_H */

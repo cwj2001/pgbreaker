@@ -12,8 +12,11 @@
  *      - pgbreaker.status_view() (backs pgbreaker.status)
  *
  * All mutating functions enforce superuser() in C (in addition to SQL REVOKE
- * FROM PUBLIC), avoid SPI / catalog writes (so read-only hot standbys can
- * trip queries locally), and persist changes atomically.
+ * FROM PUBLIC), are non-transactional, and avoid SPI / catalog writes (so
+ * read-only hot standbys can trip queries locally). Rule mutators (trip,
+ * set_rule, remove_rule, clear_rules) publish in-memory state immediately
+ * under a brief LWLock and persist atomically after unlocking; reset_stats()
+ * is memory-only.
  *
  * Copyright (c) 2026, pgbreaker contributors
  *
@@ -41,8 +44,9 @@ PG_FUNCTION_INFO_V1(pgb_sql_reset_stats);
 PG_FUNCTION_INFO_V1(pgb_sql_rules_view);
 PG_FUNCTION_INFO_V1(pgb_sql_status_view);
 
-#define PGB_RULES_VIEW_COLS  14
-#define PGB_STATUS_VIEW_COLS 7
+#define PGB_RULES_VIEW_COLS       14
+#define PGB_STATUS_VIEW_COLS      8
+#define PGB_QUIESCENT_MAX_RETRIES 1000
 
 typedef struct PgbRuleViewRow
 {
@@ -60,7 +64,8 @@ typedef struct PgbRuleViewRow
 
 static void pgb_require_superuser(const char *func_name);
 static void pgb_require_shmem(void);
-static void pgb_bump_epoch_locked(void);
+static uint64_t pgb_bump_epoch_locked(void);
+static uint32_t pgb_count_active_locked(void);
 static uint32_t pgb_alloc_rule_id_locked(void);
 static uint32_t pgb_upsert_rule(int64_t query_id,
 								Oid db_oid,
@@ -90,7 +95,7 @@ pgb_require_shmem(void)
 				 errmsg("pgbreaker must be loaded via shared_preload_libraries")));
 }
 
-static void
+static uint64_t
 pgb_bump_epoch_locked(void)
 {
 	uint64_t next_epoch;
@@ -99,6 +104,21 @@ pgb_bump_epoch_locked(void)
 	if (next_epoch == 0ULL)
 		next_epoch = 1ULL;
 	pgb_atomic_store_release_u64(&pgb_shmem->rule_epoch, next_epoch);
+	return next_epoch;
+}
+
+static uint32_t
+pgb_count_active_locked(void)
+{
+	uint32_t i;
+	uint32_t active = 0u;
+
+	for (i = 0; i < pgb_shmem->max_rules; i++)
+	{
+		if (pgb_slots[i].in_use)
+			active++;
+	}
+	return active;
 }
 
 static uint32_t
@@ -150,15 +170,16 @@ pgb_upsert_rule(int64_t query_id,
 				int32_t burst,
 				bool shadow)
 {
-	PgbRuleKey      key;
-	PgbPersistRule *persist_buf;
-	uint32_t        persist_count;
-	uint32_t        persist_next_id = 1u;
-	uint32_t        rule_id = 0u;
-	int32_t         eff_burst;
-	int32_t         found_idx = -1;
-	int32_t         free_idx = -1;
-	uint32_t        i;
+	PgbRuleKey key;
+	uint32_t   rule_id = 0u;
+	int32_t    eff_burst;
+	int32_t    found_idx = -1;
+	int32_t    free_idx = -1;
+	int32_t    busy_free_idx = -1;
+	int        busy_retries = 0;
+	uint64_t   flush_epoch = 0ULL;
+	bool       need_flush = false;
+	uint32_t   i;
 
 	if (max_concurrency < PGB_UNLIMITED)
 		ereport(ERROR,
@@ -182,26 +203,61 @@ pgb_upsert_rule(int64_t query_id,
 	key.db_oid = (uint32_t) db_oid;
 	key.role_oid = (uint32_t) role_oid;
 
-	/* Allocate persistence staging buffer before acquiring any LWLock. */
-	persist_buf = (PgbPersistRule *) palloc(sizeof(PgbPersistRule) *
-											(size_t) pgb_shmem->max_rules);
-
-	LWLockAcquire(pgb_shmem->persist_lock, LW_EXCLUSIVE);
-	LWLockAcquire(pgb_shmem->lock, LW_EXCLUSIVE);
-
-	for (i = 0; i < pgb_shmem->max_rules; i++)
+	/*
+	 * Acquire brief LW_EXCLUSIVE on lock to locate an existing key or a
+	 * quiescent unused slot (bounded wait if a retired slot is momentarily
+	 * pinned by a lock-free evaluator).
+	 */
+	for (;;)
 	{
-		if (pgb_slots[i].in_use)
+		found_idx = -1;
+		free_idx = -1;
+		busy_free_idx = -1;
+
+		LWLockAcquire(pgb_shmem->lock, LW_EXCLUSIVE);
+
+		for (i = 0; i < pgb_shmem->max_rules; i++)
 		{
-			if (pgb_key_equal(pgb_slots[i].key, key))
+			if (pgb_slots[i].in_use)
 			{
-				found_idx = (int32_t) i;
-				break;
+				if (pgb_key_equal(pgb_slots[i].key, key))
+				{
+					found_idx = (int32_t) i;
+					break;
+				}
+			}
+			else if (free_idx < 0)
+			{
+				if (pgb_slot_is_quiescent(&pgb_slots[i]))
+					free_idx = (int32_t) i;
+				else if (busy_free_idx < 0)
+					busy_free_idx = (int32_t) i;
 			}
 		}
-		else if (free_idx < 0)
+
+		if (found_idx >= 0 || free_idx >= 0)
+			break;
+
+		if (busy_free_idx >= 0)
 		{
-			free_idx = (int32_t) i;
+			LWLockRelease(pgb_shmem->lock);
+			if (busy_retries >= PGB_QUIESCENT_MAX_RETRIES)
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("pgbreaker: rule slot is temporarily busy; retry")));
+			busy_retries++;
+			CHECK_FOR_INTERRUPTS();
+			pg_usleep(100L);
+			continue;
+		}
+
+		{
+			uint32_t cap = pgb_shmem->max_rules;
+
+			LWLockRelease(pgb_shmem->lock);
+			ereport(ERROR,
+					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+					 errmsg("pgbreaker: rule table is full (max_rules=%u)", cap)));
 		}
 	}
 
@@ -209,15 +265,46 @@ pgb_upsert_rule(int64_t query_id,
 	{
 		PgbRuleSlot *slot = &pgb_slots[found_idx];
 
-		slot->max_concurrency = max_concurrency;
-		slot->max_qps = max_qps;
-		slot->burst = eff_burst;
-		slot->shadow = shadow;
-		slot->in_use = true;
-		pgb_slot_bump_gen(slot);
 		rule_id = slot->rule_id;
+
+		if (slot->max_concurrency == max_concurrency &&
+			slot->max_qps == max_qps &&
+			slot->burst == eff_burst &&
+			slot->shadow == shadow)
+		{
+			/*
+			 * True idempotent no-op: do not bump rule_gen or rule_epoch.
+			 * Retry persistence ONLY if an explicit earlier mutation failed to
+			 * persist and persistence is not paused due to startup truncation.
+			 */
+			uint64_t cur_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
+			uint64_t pers_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->persisted_epoch);
+
+			if (pgb_shmem->persist_save_pending &&
+				pers_epoch < cur_epoch &&
+				!pgb_shmem->persist_truncated)
+			{
+				flush_epoch = cur_epoch;
+				need_flush = true;
+			}
+		}
+		else
+		{
+			/*
+			 * Live policy edit on an existing key: update fields in place
+			 * WITHOUT bumping rule_gen or zeroing active_state / gcra_tat_ns,
+			 * preserving live concurrency holders and GCRA debt.
+			 */
+			slot->max_concurrency = max_concurrency;
+			slot->max_qps = max_qps;
+			slot->burst = eff_burst;
+			slot->shadow = shadow;
+			pgb_shmem->persist_save_pending = true;
+			flush_epoch = pgb_bump_epoch_locked();
+			need_flush = true;
+		}
 	}
-	else if (free_idx >= 0)
+	else
 	{
 		PgbRuleSlot *slot = &pgb_slots[free_idx];
 
@@ -229,33 +316,20 @@ pgb_upsert_rule(int64_t query_id,
 		slot->burst = eff_burst;
 		slot->shadow = shadow;
 		slot->in_use = true;
-		pgb_slot_reset_stats(slot);
-		pgb_slot_bump_gen(slot);
-	}
-	else
-	{
-		uint32_t cap = pgb_shmem->max_rules;
+		pgb_slot_activate(slot);
 
-		LWLockRelease(pgb_shmem->lock);
-		LWLockRelease(pgb_shmem->persist_lock);
-		pfree(persist_buf);
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-				 errmsg("pgbreaker: rule table is full (max_rules=%u)", cap)));
+		pgb_atomic_store_release_u32(&pgb_shmem->rule_count,
+									 pgb_count_active_locked());
+		pgb_shmem->persist_save_pending = true;
+		flush_epoch = pgb_bump_epoch_locked();
+		need_flush = true;
 	}
 
-	persist_count = pgb_collect_persist_rules_locked(persist_buf,
-													 &persist_next_id);
-	pgb_atomic_store_release_u32(&pgb_shmem->rule_count, persist_count);
-	pgb_bump_epoch_locked();
-
-	/* Release hot-path lock BEFORE disk fsync/rename. */
+	/* Publish in-memory state immediately BEFORE disk persistence. */
 	LWLockRelease(pgb_shmem->lock);
 
-	pgb_persist_save_rules(persist_buf, persist_count, persist_next_id);
-
-	LWLockRelease(pgb_shmem->persist_lock);
-	pfree(persist_buf);
+	if (need_flush)
+		pgb_persist_flush(flush_epoch);
 
 	return rule_id;
 }
@@ -271,6 +345,11 @@ pgb_sql_trip(PG_FUNCTION_ARGS)
 
 	pgb_require_superuser("trip");
 	pgb_require_shmem();
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("query_id cannot be NULL for pgbreaker.trip()")));
 
 	query_id = PG_GETARG_INT64(0);
 	if (query_id == 0)
@@ -296,20 +375,40 @@ pgb_sql_trip(PG_FUNCTION_ARGS)
 Datum
 pgb_sql_set_rule(PG_FUNCTION_ARGS)
 {
-	int64    query_id = 0;
+	int64    query_id;
 	Oid      db_oid = InvalidOid;
 	Oid      role_oid = InvalidOid;
-	int32    max_concurrency = PGB_UNLIMITED;
-	int32    max_qps = PGB_UNLIMITED;
-	int32    burst = 0;
-	bool     shadow = false;
+	int32    max_concurrency;
+	int32    max_qps;
+	int32    burst;
+	bool     shadow;
 	uint32_t rule_id;
 
 	pgb_require_superuser("set_rule");
 	pgb_require_shmem();
 
-	if (!PG_ARGISNULL(0))
-		query_id = PG_GETARG_INT64(0);
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("query_id cannot be NULL; pass 0 for wildcard")));
+	if (PG_ARGISNULL(3))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("max_concurrency cannot be NULL; pass -1 for unlimited")));
+	if (PG_ARGISNULL(4))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("max_qps cannot be NULL; pass -1 for unlimited")));
+	if (PG_ARGISNULL(5))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("burst cannot be NULL; pass 0 for default")));
+	if (PG_ARGISNULL(6))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("shadow cannot be NULL")));
+
+	query_id = PG_GETARG_INT64(0);
 
 	if (!PG_ARGISNULL(1))
 	{
@@ -327,17 +426,10 @@ pgb_sql_set_rule(PG_FUNCTION_ARGS)
 		pfree(rolename);
 	}
 
-	if (!PG_ARGISNULL(3))
-		max_concurrency = PG_GETARG_INT32(3);
-
-	if (!PG_ARGISNULL(4))
-		max_qps = PG_GETARG_INT32(4);
-
-	if (!PG_ARGISNULL(5))
-		burst = PG_GETARG_INT32(5);
-
-	if (!PG_ARGISNULL(6))
-		shadow = PG_GETARG_BOOL(6);
+	max_concurrency = PG_GETARG_INT32(3);
+	max_qps = PG_GETARG_INT32(4);
+	burst = PG_GETARG_INT32(5);
+	shadow = PG_GETARG_BOOL(6);
 
 	rule_id = pgb_upsert_rule((int64_t) query_id,
 							  db_oid,
@@ -355,54 +447,65 @@ pgb_sql_set_rule(PG_FUNCTION_ARGS)
 Datum
 pgb_sql_remove_rule(PG_FUNCTION_ARGS)
 {
-	int32           target_id;
-	PgbPersistRule *persist_buf;
-	uint32_t        persist_count = 0u;
-	uint32_t        persist_next_id = 1u;
-	bool            removed = false;
-	uint32_t        i;
+	int32    target_id;
+	bool     removed = false;
+	bool     need_flush = false;
+	uint64_t flush_epoch = 0ULL;
+	uint32_t i;
 
 	pgb_require_superuser("remove_rule");
 	pgb_require_shmem();
 
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("rule_id cannot be NULL for pgbreaker.remove_rule()")));
+
 	target_id = PG_GETARG_INT32(0);
-	if (target_id <= 0)
-		PG_RETURN_BOOL(false);
 
-	persist_buf = (PgbPersistRule *) palloc(sizeof(PgbPersistRule) *
-											(size_t) pgb_shmem->max_rules);
-
-	LWLockAcquire(pgb_shmem->persist_lock, LW_EXCLUSIVE);
 	LWLockAcquire(pgb_shmem->lock, LW_EXCLUSIVE);
 
-	for (i = 0; i < pgb_shmem->max_rules; i++)
+	if (target_id > 0)
 	{
-		if (pgb_slots[i].in_use &&
-			pgb_slots[i].rule_id == (uint32_t) target_id)
+		for (i = 0; i < pgb_shmem->max_rules; i++)
 		{
-			pgb_slots[i].in_use = false;
-			pgb_slot_bump_gen(&pgb_slots[i]);
-			pgb_slot_reset_stats(&pgb_slots[i]);
-			removed = true;
-			break;
+			if (pgb_slots[i].in_use &&
+				pgb_slots[i].rule_id == (uint32_t) target_id)
+			{
+				pgb_slots[i].in_use = false;
+				pgb_slot_retire(&pgb_slots[i]);
+				removed = true;
+				break;
+			}
 		}
 	}
 
 	if (removed)
 	{
-		persist_count = pgb_collect_persist_rules_locked(persist_buf,
-														 &persist_next_id);
-		pgb_atomic_store_release_u32(&pgb_shmem->rule_count, persist_count);
-		pgb_bump_epoch_locked();
+		pgb_atomic_store_release_u32(&pgb_shmem->rule_count,
+									 pgb_count_active_locked());
+		pgb_shmem->persist_save_pending = true;
+		flush_epoch = pgb_bump_epoch_locked();
+		need_flush = true;
+	}
+	else
+	{
+		uint64_t cur_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
+		uint64_t pers_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->persisted_epoch);
+
+		if (pgb_shmem->persist_save_pending &&
+			pers_epoch < cur_epoch &&
+			!pgb_shmem->persist_truncated)
+		{
+			flush_epoch = cur_epoch;
+			need_flush = true;
+		}
 	}
 
 	LWLockRelease(pgb_shmem->lock);
 
-	if (removed)
-		pgb_persist_save_rules(persist_buf, persist_count, persist_next_id);
-
-	LWLockRelease(pgb_shmem->persist_lock);
-	pfree(persist_buf);
+	if (need_flush)
+		pgb_persist_flush(flush_epoch);
 
 	PG_RETURN_BOOL(removed);
 }
@@ -414,36 +517,55 @@ Datum
 pgb_sql_clear_rules(PG_FUNCTION_ARGS)
 {
 	int32    cleared = 0;
-	uint32_t persist_next_id;
+	bool     was_truncated;
+	bool     need_flush = false;
+	uint64_t flush_epoch = 0ULL;
 	uint32_t i;
 
 	pgb_require_superuser("clear_rules");
 	pgb_require_shmem();
 
-	LWLockAcquire(pgb_shmem->persist_lock, LW_EXCLUSIVE);
 	LWLockAcquire(pgb_shmem->lock, LW_EXCLUSIVE);
+
+	was_truncated = pgb_shmem->persist_truncated;
 
 	for (i = 0; i < pgb_shmem->max_rules; i++)
 	{
 		if (pgb_slots[i].in_use)
 		{
 			pgb_slots[i].in_use = false;
-			pgb_slot_bump_gen(&pgb_slots[i]);
-			pgb_slot_reset_stats(&pgb_slots[i]);
+			pgb_slot_retire(&pgb_slots[i]);
 			cleared++;
 		}
 	}
 
 	pgb_atomic_store_release_u32(&pgb_shmem->rule_count, 0u);
-	if (cleared > 0)
-		pgb_bump_epoch_locked();
-	persist_next_id = pgb_shmem->next_rule_id;
+	pgb_shmem->persist_truncated = false;
+
+	if (cleared > 0 || was_truncated)
+	{
+		pgb_shmem->persist_save_pending = true;
+		flush_epoch = pgb_bump_epoch_locked();
+		need_flush = true;
+	}
+	else
+	{
+		uint64_t cur_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
+		uint64_t pers_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->persisted_epoch);
+
+		if (pers_epoch < cur_epoch)
+		{
+			/* Explicit clear_rules() intentionally establishes a clean empty file. */
+			pgb_shmem->persist_save_pending = true;
+			flush_epoch = cur_epoch;
+			need_flush = true;
+		}
+	}
 
 	LWLockRelease(pgb_shmem->lock);
 
-	pgb_persist_save_rules(NULL, 0u, persist_next_id);
-
-	LWLockRelease(pgb_shmem->persist_lock);
+	if (need_flush)
+		pgb_persist_flush(flush_epoch);
 
 	PG_RETURN_INT32(cleared);
 }
@@ -451,8 +573,10 @@ pgb_sql_clear_rules(PG_FUNCTION_ARGS)
 /*
  * pgbreaker.reset_stats() RETURNS void
  *
- * Clears cumulative hits_total, rejects_total, and shadows_total ONLY.
- * Safety invariant: NEVER modifies active_count (active_state) or rule_gen.
+ * Memory-only reset of cumulative decision counters (allows/rejects/shadows).
+ * Acquires LW_EXCLUSIVE so concurrent rules_view() snapshots cannot straddle
+ * a reset. Safety invariant: NEVER modifies active_count (active_state),
+ * eval_state, gcra_tat_ns, or rule_gen.
  */
 Datum
 pgb_sql_reset_stats(PG_FUNCTION_ARGS)
@@ -462,7 +586,7 @@ pgb_sql_reset_stats(PG_FUNCTION_ARGS)
 	pgb_require_superuser("reset_stats");
 	pgb_require_shmem();
 
-	LWLockAcquire(pgb_shmem->lock, LW_SHARED);
+	LWLockAcquire(pgb_shmem->lock, LW_EXCLUSIVE);
 
 	for (i = 0; i < pgb_shmem->max_rules; i++)
 	{
@@ -562,9 +686,10 @@ pgb_sql_rules_view(PG_FUNCTION_ARGS)
 		rows[count].burst = slot->burst;
 		rows[count].shadow = slot->shadow;
 		rows[count].active_count = pgb_slot_active_count(slot);
-		rows[count].hits_total = pgb_slot_hits(slot);
-		rows[count].rejects_total = pgb_slot_rejects(slot);
-		rows[count].shadows_total = pgb_slot_shadows(slot);
+		pgb_slot_read_stats(slot,
+							&rows[count].hits_total,
+							&rows[count].rejects_total,
+							&rows[count].shadows_total);
 		count++;
 	}
 
@@ -628,6 +753,11 @@ pgb_sql_rules_view(PG_FUNCTION_ARGS)
 		values[13] = Int64GetDatum((int64) r->shadows_total);
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+
+		if (!nulls[3])
+			pfree(DatumGetPointer(values[3]));
+		if (!nulls[5])
+			pfree(DatumGetPointer(values[5]));
 	}
 
 	pfree(rows);
@@ -644,8 +774,12 @@ pgb_sql_status_view(PG_FUNCTION_ARGS)
 	Datum          values[PGB_STATUS_VIEW_COLS];
 	bool           nulls[PGB_STATUS_VIEW_COLS];
 	uint64_t       epoch;
+	uint64_t       pers_epoch;
 	uint32_t       count;
 	uint32_t       max_rules;
+	bool           truncated;
+	bool           persisted;
+	bool           can_see_full_path;
 	char          *persist_path;
 
 	pgb_require_shmem();
@@ -654,11 +788,22 @@ pgb_sql_status_view(PG_FUNCTION_ARGS)
 	memset(values, 0, sizeof(values));
 	memset(nulls, 0, sizeof(nulls));
 
+	/* Take a consistent snapshot of shared status metadata under LW_SHARED. */
+	LWLockAcquire(pgb_shmem->lock, LW_SHARED);
 	epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->rule_epoch);
+	pers_epoch = pgb_atomic_load_acquire_u64(&pgb_shmem->persisted_epoch);
+	truncated = pgb_shmem->persist_truncated;
 	count = pgb_atomic_load_acquire_u32(&pgb_shmem->rule_count);
 	max_rules = pgb_shmem->max_rules;
+	LWLockRelease(pgb_shmem->lock);
 
-	if (DataDir != NULL)
+	persisted = (pers_epoch == epoch && !truncated);
+
+	/* Only expose absolute DataDir path to superusers / pg_read_all_settings. */
+	can_see_full_path = superuser() ||
+		has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_SETTINGS);
+
+	if (can_see_full_path && DataDir != NULL)
 		persist_path = psprintf("%s/%s", DataDir, PGB_PERSIST_REL_PATH);
 	else
 		persist_path = pstrdup(PGB_PERSIST_REL_PATH);
@@ -670,8 +815,10 @@ pgb_sql_status_view(PG_FUNCTION_ARGS)
 	values[4] = Int32GetDatum((int32) count);
 	values[5] = Int32GetDatum((int32) max_rules);
 	values[6] = CStringGetTextDatum(persist_path);
+	values[7] = BoolGetDatum(persisted);
 
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	pfree(DatumGetPointer(values[6]));
 	pfree(persist_path);
 
 	return (Datum) 0;
