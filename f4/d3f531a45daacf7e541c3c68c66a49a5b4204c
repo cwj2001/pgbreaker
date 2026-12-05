@@ -1,0 +1,20 @@
+.gitignore
+  h_e67542e3287ef7 1-36
+LICENSE
+  h_e67542e3287ef7 1-20
+docs/architecture/pgbreaker-design.md
+  h_e67542e3287ef7 1-228
+docs/research/pg-circuit-breaker-market-and-tech-research.md
+  h_e67542e3287ef7 1-240
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f4d3f531a45daacf7e541c3c68c66a49a5b4204c",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
