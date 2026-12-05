@@ -1,0 +1,14 @@
+README.md
+  h_e67542e3287ef7 1-228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "371ee3090e7e893ff38c96302b27b301e0b836fd",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
