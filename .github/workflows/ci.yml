@@ -80,3 +80,16 @@ jobs:
         run: |
           export PATH="/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH"
           make PG_CONFIG="$PG_CONFIG" test-pg
+
+  demo-smoke:
+    name: Chaos Demo Smoke Test (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run 30-second chaos demo end-to-end
+        run: ./demo/run_demo.sh
+
+      - name: Tear down demo stack
+        if: always()
+        run: docker compose -p "pgbreaker-demo-$(id -u)" -f demo/docker-compose.yml down -v

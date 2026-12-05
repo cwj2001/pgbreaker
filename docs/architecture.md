@@ -101,8 +101,8 @@ make test-core
 
 # End-to-end PostgreSQL integration, chaos, hot standby & pgbench suite
 make && sudo make install
-make test-pg                 # full suite including pgbench
-SKIP_BENCH=1 make test-pg    # fast CI mode (10 suites, ~13s)
+make test-pg                 # full suite including pgbench (12 suites)
+SKIP_BENCH=1 make test-pg    # fast CI mode (11 suites, ~16s)
 ```
 
 Override compilers or `pg_config` as needed:
@@ -114,18 +114,19 @@ make PG_CONFIG=/usr/pgsql-16/bin/pg_config && sudo make PG_CONFIG=/usr/pgsql-16/
 
 ### Verified Test Matrix (v0.1.0)
 
-- **Core engine (`tests/core/test_pgb_core.c`)**: **16/16 suites** across 5 standalone builds (C99 & C11 Clang ASan+UBSan, C99 & C11 Clang TSan with 64-worker + control-plane churner stress, deterministic `eval_state` pin rendezvous, per-window `pgb_log_rate_allow` oracle, GCRA stale-timestamp / `!clock_ok` preservation / overflow checks, subxact & full drains, duplicate-release probes, and GCC `-O2` Release) — `0` warnings, `0` leaks, `0` data races.
+- **Core engine (`tests/core/test_pgb_core.c`)**: **17/17 suites** across 5 standalone builds (C99 & C11 Clang ASan+UBSan, C99 & C11 Clang TSan with 64-worker + control-plane churner stress, live `pgb_try_acquire` + deterministic `eval_state` pin rendezvous, per-window `pgb_log_rate_allow` oracle, GCRA stale-timestamp / `!clock_ok` preservation / overflow checks, subxact & full drains, duplicate-release probes, and GCC `-O2` Release) — `0` warnings, `0` leaks, `0` data races.
 - **PostgreSQL 14–18 CI & Integration Suite (`tests/pg/run_pg_tests.sh`)**: Unix-socket-only isolated primary + hot-standby clusters running with default `compute_query_id = 'auto'` (verifying `EnableQueryId()`):
-  1. Control API (`CREATE EXTENSION pgbreaker` under restrictive default privileges, `trip`, `trip(0)` `22023`, `set_rule` live upsert & explicit-`NULL` `22023`, non-transactional `ROLLBACK`, `remove_rule`, `clear_rules`, `reset_stats` preserving live `active_count`, `rules` & `status` views including `persisted`, dropped-role `NULL`, and un-preloaded `55000` errors)
-  2. Enforcement (`SQLSTATE 53P01` + `DETAIL`) vs per-rule & `SIGHUP` global `shadow`, and `emit_log_hook` server-log suppression (`0` lines when `off`, `<= 10` `LOG` lines/window when `on`)
+  1. Control API (`CREATE EXTENSION pgbreaker` under restrictive default privileges, schema-hijack rejection including `CREATE DOMAIN`, `trip`, `trip(0)` `22023`, `set_rule` live upsert & explicit-`NULL` `22023`, non-transactional `ROLLBACK`, `remove_rule`, `clear_rules`, `reset_stats` preserving live `active_count`, `rules` & `status` views including `persisted`, dropped-role `NULL`, and un-preloaded `55000` errors)
+  2. Enforcement (`SQLSTATE 53P01` + `DETAIL`) vs per-rule & `SIGHUP` global `shadow`, and `emit_log_hook` server-log suppression (`0` lines when `off`, `<= 10` `LOG` lines/window when `on`, without suppressing unrelated user `53P01` errors)
   3. `SIGHUP` emergency bypass (`pgbreaker.enabled = off / on`)
   4. Effective-role enforcement (`SET ROLE`, PG 16+ `pg_use_reserved_connections` including `WITH INHERIT FALSE` and live `GRANT`/`REVOKE`), `EXPLAIN`-only, real parallel workers (`Workers Launched >= 1`, leader `hits_total = 1`), direct ACL & `pg_read_all_stats` vs `pg_monitor` `persist_path` isolation, C-level `superuser()` auth, and `(q,d,r) > (q,0,0)` precedence
   5. Concurrency enforcement (`max_concurrency = 2` with deterministic advisory-lock barriers and bounded `lock_timeout` probes, `active_count = 0`)
-  6. Zero-leak chaos: pooled-connection checks after `ERROR`/`statement_timeout`/`pg_cancel_backend`, `pg_terminate_backend` (`57P01`), `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`/`RELEASE SAVEPOINT`, `WITH HOLD` cursors, out-of-order multi-cursor close, failing parent cursor inside child savepoint with sibling cursor live, 32-cursor ledger-full `53P01` rejection, mid-flight rule added during running PL/pgSQL function, depth-6 recursion + `EXCEPTION`, mid-flight `rule_gen` bump with active replacement holder (all `active_count == 0`)
+  6. Zero-leak chaos: pooled-connection checks after `ERROR`/`statement_timeout`/`pg_cancel_backend`, `pg_terminate_backend` (`57P01`), `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`/`RELEASE SAVEPOINT`, `WITH HOLD` cursors, `NO SCROLL` backward-fetch portal cleanup, returned `refcursor` deferred admission, `SCROLL` + `MOVE ABSOLUTE 0` rewind safety, out-of-order multi-cursor close, failing parent cursor inside child savepoint with sibling cursor live, 32-cursor ledger-full `53P01` rejection, mid-flight rule added during running PL/pgSQL function, depth-6 recursion + `EXCEPTION`, mid-flight `rule_gen` bump with active replacement holder (all `active_count == 0`)
   7. Wire Extended Query Protocol (`PQexecParams`) & `PREPARE`/`EXECUTE` cached generic plan interception across PG 14–18
   8. GCRA QPS rate limiting (burst, cap, elapsed-time admission bounds, phase-2 delta, combined concurrency rollback `active_count == 0`)
-  9. Restart & immediate-crash persistence, `status.persisted` failure/retry + crash verification, FIFO fail-open without hang, lowered `max_rules` preservation until `clear_rules()`, concurrent mutator convergence, and CRC32C-corrupt/truncated fail-open recovery
+  9. Restart & immediate-crash persistence, `status.persisted` failure/retry + crash verification, atomic FIFO replacement, startup orphan `.tmp.*` cleanup, lowered `max_rules` preservation until `clear_rules()`, concurrent mutator convergence, and CRC32C-corrupt/truncated fail-open recovery (preserving corrupt disk files across no-op calls)
   10. Read-only hot standby (`pg_basebackup` seed identity + live WAL streaming over Unix sockets + local standby `trip()` isolated from primary + standby restart persistence)
+  11. `pg_stat_statements` bidirectional co-loading (`'pg_stat_statements,pgbreaker'` and `'pgbreaker,pg_stat_statements'`): bit-for-bit `queryid` parity, concurrency & `trip()` enforcement, accurate `pg_stat_statements.calls` accounting, and `0` slot leaks
 
 ### Micro-Benchmark (`pgbench`)
 

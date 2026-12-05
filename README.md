@@ -21,7 +21,7 @@ make && sudo make install
 # make PG_CONFIG=/usr/pgsql-16/bin/pg_config && sudo make PG_CONFIG=/usr/pgsql-16/bin/pg_config install
 ```
 
-Enable in `postgresql.conf` and restart PostgreSQL (`pgbreaker` calls `EnableQueryId()`, so PostgreSQL's default `compute_query_id = 'auto'` works automatically):
+Enable in `postgresql.conf` and restart PostgreSQL (`pgbreaker` calls `EnableQueryId()`, works with PostgreSQL's default `compute_query_id = 'auto'`, and co-loads cleanly with `pg_stat_statements` in either load order):
 
 ```ini
 shared_preload_libraries = 'pgbreaker'
