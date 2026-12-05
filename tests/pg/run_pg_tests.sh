@@ -2188,7 +2188,161 @@ EOF
 }
 
 # -------------------------------------------------------------------------
-# Test 11: pgbench Micro-Benchmark (Explicit Exit Checks & -n)
+# Test 11: pg_stat_statements Co-Loading (Both shared_preload_libraries Orders)
+# -------------------------------------------------------------------------
+test_11_pg_stat_statements_coload() {
+	if [ ! -f "$SHAREDIR/extension/pg_stat_statements.control" ]; then
+		fail "Test 11: pg_stat_statements extension not found in $SHAREDIR/extension"
+	fi
+
+	local order
+	for order in "pg_stat_statements,pgbreaker" "pgbreaker,pg_stat_statements"; do
+		"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
+		set_pg_conf_guc "$PRIMARY_DATA/postgresql.conf" "shared_preload_libraries" "'$order'"
+		"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
+
+		assert_eq "$(psql_su -c "SHOW shared_preload_libraries;")" "$order" "co-load order active: $order"
+		assert_eq "$(psql_su -c "SHOW compute_query_id;")" "auto" "co-load runs with default compute_query_id='auto' ($order)"
+
+		psql_su -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;" >/dev/null
+		psql_su -c "SELECT pgbreaker.clear_rules();" >/dev/null
+		psql_su -c "SELECT pg_stat_statements_reset();" >/dev/null
+
+		python3 -E - "$TMPDIR_ROOT" "$PGLIBDIR" "$SOCK_DIR" "$PRIMARY_PORT" "$SUPERUSER" "$order" "$PY_CHECKS_FILE" <<'PY'
+import sys, threading, time
+sys.path.insert(0, sys.argv[1])
+from pgb_libpq import load_libpq, PgConn, Checker
+
+libdir, sock, port, su, order, cfile = sys.argv[2:8]
+chk = Checker(cfile)
+lib = load_libpq(libdir)
+su_conn = PgConn(lib, f"host={sock} port={port} user={su} dbname=postgres")
+su_lock = PgConn(lib, f"host={sock} port={port} user={su} dbname=postgres")
+app = PgConn(lib, f"host={sock} port={port} user=app_user dbname=postgres")
+app_probe = PgConn(lib, f"host={sock} port={port} user=app_user dbname=postgres")
+errs = []
+
+try:
+    app_probe.exec_ok("SET lock_timeout = '2s';")
+
+    # 1. Execute two distinct queries as app_user so pg_stat_statements records their exact queryids.
+    v = app.scalar("SELECT val FROM pgb_test_tbl WHERE id = 301;")
+    chk.check(v == "row-301", f"[{order}] warmup SELECT expected row-301, got {v}")
+    app.exec_ok("SELECT pg_advisory_lock(901101), pg_advisory_unlock(901101);")
+
+    # 2. Read queryids directly from pg_stat_statements (never EXPLAIN) and verify initial calls == 1.
+    trip_qid = su_conn.scalar(
+        "SELECT queryid FROM pg_stat_statements "
+        "WHERE userid = (SELECT oid FROM pg_roles WHERE rolname = 'app_user') "
+        "  AND dbid = (SELECT oid FROM pg_database WHERE datname = 'postgres') "
+        "  AND query LIKE 'SELECT val FROM pgb_test_tbl WHERE id = %' "
+        "  AND calls = 1 "
+        "LIMIT 1;"
+    )
+    chk.check(trip_qid is not None and trip_qid != "0", f"[{order}] could not read trip queryid from pg_stat_statements")
+
+    lock_qid = su_conn.scalar(
+        "SELECT queryid FROM pg_stat_statements "
+        "WHERE userid = (SELECT oid FROM pg_roles WHERE rolname = 'app_user') "
+        "  AND dbid = (SELECT oid FROM pg_database WHERE datname = 'postgres') "
+        "  AND query LIKE 'SELECT pg_advisory_lock(%pg_advisory_unlock(%' "
+        "  AND calls = 1 "
+        "LIMIT 1;"
+    )
+    chk.check(lock_qid is not None and lock_qid != "0", f"[{order}] could not read lock queryid from pg_stat_statements")
+
+    # 3. Concurrency cap (max_concurrency=1) keyed by pg_stat_statements.queryid!
+    conc_rid = su_conn.scalar(f"SELECT pgbreaker.set_rule(query_id => {lock_qid}, max_concurrency => 1);")
+    su_lock.exec_ok("SELECT pg_advisory_lock(901101);")
+
+    def holder():
+        c = PgConn(lib, f"host={sock} port={port} user=app_user dbname=postgres")
+        try:
+            c.exec_ok("SELECT pg_advisory_lock(901101), pg_advisory_unlock(901101);")
+        except Exception as exc:
+            errs.append(str(exc))
+        finally:
+            c.close()
+
+    t = threading.Thread(target=holder)
+    t.start()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if su_conn.scalar(f"SELECT active_count FROM pgbreaker.rules WHERE rule_id = {conc_rid};") == "1":
+            break
+        time.sleep(0.02)
+    chk.check(su_conn.scalar(f"SELECT active_count FROM pgbreaker.rules WHERE rule_id = {conc_rid};") == "1",
+              f"[{order}] holder failed to reach active_count=1")
+
+    # 2nd concurrent session must fast-fail with 53P01!
+    ok, _, st, _, det = app_probe.exec_raw("SELECT pg_advisory_lock(901101), pg_advisory_unlock(901101);")
+    chk.check((not ok) and st == "53P01" and "reason=concurrency_limit" in det,
+              f"[{order}] 2nd concurrent session not rejected: ok={ok} st={st} det={det}")
+
+    # Release barrier and confirm clean zero-leak release + pg_stat_statements recorded completed call!
+    su_lock.exec_ok("SELECT pg_advisory_unlock(901101);")
+    t.join(timeout=5.0)
+    chk.check((not t.is_alive()) and (not errs), f"[{order}] holder errors: {errs}")
+
+    conc_stats = su_conn.scalar(
+        f"SELECT active_count || '|' || hits_total || '|' || rejects_total "
+        f"FROM pgbreaker.rules WHERE rule_id = {conc_rid};"
+    )
+    chk.check(conc_stats == "0|2|1", f"[{order}] unexpected concurrency stats: {conc_stats}")
+
+    lock_calls = su_conn.scalar(
+        f"SELECT calls FROM pg_stat_statements "
+        f"WHERE userid = (SELECT oid FROM pg_roles WHERE rolname = 'app_user') "
+        f"  AND dbid = (SELECT oid FROM pg_database WHERE datname = 'postgres') "
+        f"  AND queryid = {lock_qid};"
+    )
+    chk.check(lock_calls == "2", f"[{order}] pg_stat_statements lock calls expected 2, got {lock_calls}")
+
+    # 4. Trip enforcement keyed directly by pg_stat_statements.queryid!
+    trip_rid = su_conn.scalar(f"SELECT pgbreaker.trip(query_id => {trip_qid});")
+    ok, _, st, _, det = app.exec_raw("SELECT val FROM pgb_test_tbl WHERE id = 301;")
+    chk.check((not ok) and st == "53P01" and f"rule_id={trip_rid}" in det and f"query_id={trip_qid}" in det,
+              f"[{order}] tripped query not rejected with 53P01: ok={ok} st={st} det={det}")
+
+    # 5. Un-tripped queries MUST still execute and be accurately recorded by pg_stat_statements!
+    c1 = app.scalar("SELECT count(*) FROM pgb_test_tbl WHERE id <= 301;")
+    c2 = app.scalar("SELECT count(*) FROM pgb_test_tbl WHERE id <= 301;")
+    chk.check(c1 == "301" and c2 == "301", f"[{order}] un-tripped SELECT count(*) failed: {c1}, {c2}")
+
+    untr_calls = su_conn.scalar(
+        "SELECT calls FROM pg_stat_statements "
+        "WHERE userid = (SELECT oid FROM pg_roles WHERE rolname = 'app_user') "
+        "  AND dbid = (SELECT oid FROM pg_database WHERE datname = 'postgres') "
+        "  AND query LIKE 'SELECT count(*) FROM pgb_test_tbl WHERE id <= %' "
+        "LIMIT 1;"
+    )
+    chk.check(untr_calls == "2", f"[{order}] pg_stat_statements un-tripped calls expected 2, got {untr_calls}")
+
+    # Verify zero active_count leaks across all rules before teardown.
+    total_active = su_conn.scalar("SELECT COALESCE(SUM(active_count), 0) FROM pgbreaker.rules;")
+    chk.check(total_active == "0", f"[{order}] leaked active_count: {total_active}")
+    chk.flush()
+finally:
+    app_probe.close()
+    app.close()
+    su_lock.close()
+    su_conn.close()
+PY
+		add_py_checks
+		psql_su -c "SELECT pgbreaker.clear_rules();" >/dev/null
+	done
+
+	# Restore clean single-extension shared_preload_libraries='pgbreaker'.
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -w stop >/dev/null
+	set_pg_conf_guc "$PRIMARY_DATA/postgresql.conf" "shared_preload_libraries" "'pgbreaker'"
+	"$PGBIN/pg_ctl" -D "$PRIMARY_DATA" -l "$PRIMARY_LOG" -w start >/dev/null
+
+	pass_suite "Test 11: pg_stat_statements co-loading (both preload orders: queryid parity, concurrency/trip enforcement, stats recording, 0 leaks)"
+}
+
+# -------------------------------------------------------------------------
+# Test 12: pgbench Micro-Benchmark (Explicit Exit Checks & -n)
 # -------------------------------------------------------------------------
 BENCH_TPS=""
 BENCH_LAT=""
@@ -2231,9 +2385,9 @@ run_pgbench_case() {
 	fi
 }
 
-test_11_pgbench_microbenchmark() {
+test_12_pgbench_microbenchmark() {
 	if [ "$SKIP_BENCH" = "1" ]; then
-		echo "  [SKIP] Test 11: pgbench micro-benchmark skipped (SKIP_BENCH=1)"
+		echo "  [SKIP] Test 12: pgbench micro-benchmark skipped (SKIP_BENCH=1)"
 		return 0
 	fi
 
@@ -2325,7 +2479,7 @@ for name, tps, lat in cases:
     print(f"  {name:<38} {tps:>12.1f} {lat:>14.3f} {delta:>+11.2f}%")
 PY
 
-	pass_suite "Test 11: pgbench micro-benchmark completed cleanly (active_count=0)"
+	pass_suite "Test 12: pgbench micro-benchmark completed cleanly (active_count=0)"
 }
 
 # -------------------------------------------------------------------------
@@ -2342,6 +2496,7 @@ test_07_extended_query_and_prepare
 test_08_gcra_qps
 test_09_persistence_and_fail_open
 test_10_standby_local_trip
-test_11_pgbench_microbenchmark
+test_11_pg_stat_statements_coload
+test_12_pgbench_microbenchmark
 
 echo "=== ALL $PASS_COUNT PG SUITES PASSED ($ASSERT_COUNT assertions, 0 leaks) ==="
