@@ -1,0 +1,6 @@
+# pgbreaker extension
+comment = 'Minimal, lock-free circuit breaker and SQL concurrency/QPS limiter'
+default_version = '0.1.0'
+module_pathname = '$libdir/pgbreaker'
+relocatable = false
+schema = pgbreaker
