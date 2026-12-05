@@ -2,7 +2,7 @@
 
 ## Language
 
-Write all source code, comments, error messages, SQL definitions and comments, tests, commit messages, `README.md`, and public documentation in **English**. Existing Chinese architecture and research notes under `docs/` remain as historical archive only.
+Write all source code, comments, error messages, SQL definitions and comments, tests, commit messages, `README.md`, and documentation in **English**.
 
 ## Architectural Redlines
 
@@ -26,5 +26,5 @@ Write all source code, comments, error messages, SQL definitions and comments, t
 
 ## Reference Pointers
 
-- **Architecture & v2.0 spec** — read before modifying shared memory layout, matching precedence, SQL/GUC surface, or persistence format: `docs/architecture/pgbreaker-design.md` (archive, Chinese).
-- **Prior art & scope rationale** — read when evaluating feature boundaries or Non-Goals: `docs/research/pg-circuit-breaker-market-and-tech-research.md` (archive, Chinese).
+- **Architecture, safety invariants, and non-goals** — read before modifying shared memory layout, atomic concurrency/GCRA logic, persistence format, or scope boundaries: `docs/architecture.md`.
+- **SQL API, GUCs, matching precedence, and error codes** — read before modifying SQL functions, views, GUC behavior, or rejection error details: `docs/reference.md`.
