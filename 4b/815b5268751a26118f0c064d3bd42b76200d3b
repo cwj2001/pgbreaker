@@ -1,0 +1,20 @@
+AGENTS.md
+  h_e67542e3287ef7 1-30
+Makefile
+  h_e67542e3287ef7 1-77
+pgbreaker.control
+  h_e67542e3287ef7 1-6
+sql/pgbreaker--0.1.0.sql
+  h_e67542e3287ef7 1-106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4b815b5268751a26118f0c064d3bd42b76200d3b",
+  "prompts": {},
+  "humans": {
+    "h_e67542e3287ef7": {
+      "author": "pgbreaker Maintainers <maintainers@pgbreaker.local>"
+    }
+  }
+}
