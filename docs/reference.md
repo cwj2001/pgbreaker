@@ -120,9 +120,10 @@ To prevent log storms, `pgbreaker` suppresses server-side logging of raw `53P01`
 
 ## Primary & Standby Behavior
 
-Rules are strictly node-local, stored in shared memory and `$PGDATA/pg_stat/pgbreaker.rules`, and never replicate via WAL. You can run `pgbreaker.trip()` or `pgbreaker.set_rule()` directly on a read-only hot standby without affecting the primary.
-
-Because `pg_basebackup` copies `$PGDATA/pg_stat/`, any persisted rules file present on the primary at backup time seeds the new standby initially; afterward, primary and standby rules evolve independently.
+- **Cluster setup**: configure `shared_preload_libraries = 'pgbreaker'` on every primary and standby node you want protected, and run `CREATE EXTENSION pgbreaker;` once on the primary (the SQL functions and views replicate to standbys via WAL).
+- **Dynamic control on read-only standbys**: all 5 control functions (`trip`, `set_rule`, `remove_rule`, `clear_rules`, `reset_stats`) and `SIGHUP` GUC reloads (`enabled`, `shadow`, `log_rejects`) work dynamically on a read-only hot standby with no restart and survive standby restarts.
+- **Failover and switchover**: rules live strictly in node-local shared memory and `$PGDATA/pg_stat/pgbreaker.rules` and never replicate via WAL, so rules added only on the old primary are not automatically present on a newly promoted standby. Apply standing cluster-wide rules across all nodes with your orchestrator (such as a Patroni `on_role_change` hook or Ansible).
+- **Initial seeding via `pg_basebackup`**: because `pg_basebackup` copies `$PGDATA/pg_stat/`, any persisted rules file present on the primary at backup time seeds the new standby initially; afterward, primary and standby rules evolve independently.
 
 ## Operational Playbooks
 
