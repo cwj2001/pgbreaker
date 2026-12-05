@@ -15,17 +15,19 @@ concurrency:
 
 jobs:
   core-sanitizers:
-    name: Core Engine (ASan/UBSan, TSan, Release)
+    name: Core Engine (ASan/UBSan, TSan, C11, Release)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install compilers
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang gcc make
 
-      - name: Run standalone core tests (ASan+UBSan, TSan, Release)
+      - name: Run standalone core tests (C99 & C11 ASan+UBSan, TSan, Release)
         run: make test-core
 
   pg-integration:
@@ -53,10 +55,23 @@ jobs:
 
       - name: Build and install pgbreaker (PG ${{ matrix.pg }})
         env:
+          DEBIAN_FRONTEND: noninteractive
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
         run: |
-          make PG_CONFIG="$PG_CONFIG" with_llvm=no
-          sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
+          if [ "${{ matrix.pg }}" = "16" ]; then
+            # Exercise the default PGXS toolchain (including LLVM bitcode) without with_llvm=no.
+            PGXS_GLOBAL="$(dirname "$("$PG_CONFIG" --pgxs)")/../Makefile.global"
+            CLANG_BIN="$(awk -F= '/^[[:space:]]*CLANG[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' "$PGXS_GLOBAL")"
+            CLANG_PKG="$(basename "${CLANG_BIN:-clang}")"
+            LLVM_PKG="${CLANG_PKG/clang/llvm}"
+            sudo apt-get install -y --no-install-recommends "$CLANG_PKG" "$LLVM_PKG"
+            make PG_CONFIG="$PG_CONFIG"
+            sudo make PG_CONFIG="$PG_CONFIG" install
+            test -s "$("$PG_CONFIG" --pkglibdir)/bitcode/pgbreaker.index.bc"
+          else
+            make PG_CONFIG="$PG_CONFIG" with_llvm=no
+            sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
+          fi
 
       - name: Run PostgreSQL integration, chaos, and standby tests
         env:

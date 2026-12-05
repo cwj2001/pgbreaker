@@ -1,10 +1,10 @@
 {
   "name": "pgbreaker",
   "abstract": "Minimal, lock-free circuit breaker and SQL concurrency/QPS limiter for PostgreSQL",
-  "description": "pgbreaker is a Pure C99 + PGXS PostgreSQL extension providing lock-free integer-key (query_id, db, role) circuit breaking, concurrency limiting, and GCRA smooth QPS rate limiting with zero-BgWorker atomic file persistence and hot-standby support.",
+  "description": "pgbreaker is a Pure C99 + PGXS PostgreSQL extension (PG 14-18) providing lock-free integer-key (query_id, db, role) circuit breaking, concurrency limiting, and GCRA smooth QPS rate limiting with zero-BgWorker atomic file persistence and hot-standby support.",
   "version": "0.1.0",
   "maintainer": [
-    "cwj2001"
+    "cwj2001 <2965241316@qq.com>"
   ],
   "license": "postgresql",
   "release_status": "stable",

@@ -27,6 +27,7 @@ tests/core/*.out
 # Runtime state files
 *.rules
 *.rules.tmp
+pgbreaker.rules.tmp.*
 
 # Editor & tooling files
 *.swp
