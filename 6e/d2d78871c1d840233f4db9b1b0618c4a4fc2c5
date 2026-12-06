@@ -1,0 +1,19 @@
+README.md
+  s_d0dca72ce51906::t_389226b113d3c0 16-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6ed2d78871c1d840233f4db9b1b0618c4a4fc2c5",
+  "prompts": {},
+  "sessions": {
+    "s_d0dca72ce51906": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c3c45053-e6d9-4bd2-b795-c9fae949669c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
