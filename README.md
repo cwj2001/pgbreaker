@@ -13,6 +13,8 @@ A minimal, lock-free circuit breaker and SQL concurrency/QPS limiter for Postgre
 
 Prebuilt `.deb` (Debian 12+ / Ubuntu 24.04+) and `.rpm` (EL9) packages for PostgreSQL 14-18, plus the PGXN `.zip` and `SHA256SUMS.txt`, are on [GitHub Releases](https://github.com/cwj2001/pgbreaker/releases).
 
+Or install via [PGXN](https://pgxn.org/dist/pgbreaker/): `pgxn install pgbreaker`.
+
 To build from source (requires PostgreSQL 14-18 server headers and GCC or Clang):
 
 ```bash
